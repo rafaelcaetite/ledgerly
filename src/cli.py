@@ -303,6 +303,16 @@ def handle_recurring(args: argparse.Namespace) -> int:
         return 1
 
 
+def handle_serve(args: argparse.Namespace) -> int:
+    """Handle serve command to launch mobile frontend server."""
+    from src.web_server import run_server
+
+    port = getattr(args, "port", 8000)
+    db_path = getattr(args, "db", DEFAULT_DATABASE_PATH)
+    run_server(port=port, db_path=db_path)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct command-line argument parser."""
     parser = argparse.ArgumentParser(
@@ -419,6 +429,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allowed amount variation percentage (default: 0.05 for 5%)",
     )
 
+    # Serve subcommand (Mobile Frontend)
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Launch local web server with mobile glassmorphism UI",
+    )
+    serve_parser.add_argument(
+        "--port",
+        default=8000,
+        type=int,
+        help="Port to bind server (default: 8000)",
+    )
+    serve_parser.add_argument(
+        "--db",
+        default=DEFAULT_DATABASE_PATH,
+        type=str,
+        help=f"Path to SQLite database file (default: {DEFAULT_DATABASE_PATH})",
+    )
+
     return parser
 
 
@@ -435,6 +463,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return handle_report(args)
     elif args.command == "recurring":
         return handle_recurring(args)
+    elif args.command == "serve":
+        return handle_serve(args)
 
     parser.print_help()
     return 1
