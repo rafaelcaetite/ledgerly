@@ -206,3 +206,29 @@ class RecurringExpense:
                 f"confidence must be between 0.0 and 1.0, got {self.confidence}"
             )
 
+
+@dataclass(frozen=True)
+class MerchantMemoryRule:
+    """Persistent active learning memory rule taught by the user.
+
+    Enables the AI to memorize ambiguous merchants, personal Pix transfers, and
+    custom labels, achieving 100% confidence for recurring occurrences.
+    """
+
+    id: str
+    pattern: str
+    canonical_merchant: str
+    category: SpendCategory
+    user_label: str
+    created_at: datetime
+    match_count: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.pattern or not self.pattern.strip():
+            raise DomainValidationError("pattern must not be empty.")
+        if not self.canonical_merchant or not self.canonical_merchant.strip():
+            raise DomainValidationError("canonical_merchant must not be empty.")
+        if self.match_count < 0:
+            raise DomainValidationError(f"match_count must be non-negative, got {self.match_count}")
+
+

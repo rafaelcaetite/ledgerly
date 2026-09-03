@@ -12,9 +12,12 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sys
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 import urllib.parse
+import uuid
+from datetime import datetime, timezone
 
 from src.adapters.classification.claude_classifier import ClaudeMerchantClassifier
 from src.adapters.classification.fallback_classifier import FallbackMerchantClassifier
@@ -23,7 +26,13 @@ from src.adapters.ingestion.csv_source import CsvTransactionSource
 from src.adapters.ingestion.ofx_source import OfxTransactionSource
 from src.adapters.persistence.sqlite_repository import SqliteTransactionRepository
 from src.adapters.synthesis.synthetic_financial_generator import SyntheticFinancialGenerator
-from src.domain.entities import EnrichedTransaction, SpendCategory, TransactionType
+from src.domain.entities import (
+    CleanMerchant,
+    EnrichedTransaction,
+    MerchantMemoryRule,
+    SpendCategory,
+    TransactionType,
+)
 from src.ports.merchant_classifier import MerchantClassifierPort
 from src.services.benchmark_service import BenchmarkService
 from src.services.pipeline_service import PipelineService
@@ -87,16 +96,22 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 self._handle_get_accounts()
             elif path == "/api/transactions":
                 self._handle_get_transactions(query)
+            elif path == "/api/learning/pending":
+                self._handle_get_learning_pending()
+            elif path == "/api/learning/memories":
+                self._handle_get_learning_memories()
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
         def do_POST(self) -> None:
-            """Handle POST requests for statement ingestion and AI benchmarking."""
+            """Handle POST requests for statement ingestion and AI active learning."""
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
             if path == "/api/ingest":
                 self._handle_post_ingest()
+            elif path == "/api/learning/teach":
+                self._handle_post_learning_teach()
             elif path == "/api/benchmark":
                 self._handle_post_benchmark()
             else:
@@ -317,6 +332,147 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                         self._send_json(HTTPStatus.OK, {"transactions": txs})
                     finally:
                         cursor.close()
+            except Exception as e:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
+
+        def _handle_get_learning_pending(self) -> None:
+            """Return transactions requiring user guidance/labels (e.g. unmapped Pix or low confidence)."""
+            repo = SqliteTransactionRepository(database_path=db_path)
+            try:
+                with repo.get_connection() as conn:
+                    cursor = conn.cursor()
+                    try:
+                        cursor.execute(
+                            """
+                            SELECT id, raw_description, merchant_name, category, amount, type, posted_at, merchant_confidence
+                            FROM transactions
+                            WHERE (merchant_confidence < 0.90 OR category = 'UNCATEGORIZED' OR UPPER(raw_description) LIKE '%PIX%')
+                            ORDER BY posted_at DESC
+                            LIMIT 15
+                            """
+                        )
+                        pending = []
+                        seen_descriptions = set()
+                        for r in cursor.fetchall():
+                            raw_desc = r["raw_description"]
+                            if raw_desc in seen_descriptions:
+                                continue
+                            seen_descriptions.add(raw_desc)
+
+                            # Extract counterparty from PIX description
+                            counterparty = raw_desc
+                            upper_desc = raw_desc.upper()
+                            if "PIX" in upper_desc:
+                                cp = re.sub(
+                                    r"^(PIX\s+TRANSF|PIX\s+ENVIADO|PIX\s+RECEBIDO|PIX\s+PAGAMENTO|PIX)\s*",
+                                    "",
+                                    raw_desc,
+                                    flags=re.IGNORECASE,
+                                ).strip()
+                                if cp:
+                                    counterparty = cp
+
+                            pending.append({
+                                "id": r["id"],
+                                "raw_description": raw_desc,
+                                "counterparty": counterparty,
+                                "current_merchant": r["merchant_name"],
+                                "suggested_category": r["category"],
+                                "amount": f"{Decimal(r['amount']):.2f}",
+                                "type": r["type"],
+                                "posted_at": r["posted_at"][:10],
+                                "confidence": float(r["merchant_confidence"]),
+                            })
+                        self._send_json(HTTPStatus.OK, {"pending": pending, "total": len(pending)})
+                    finally:
+                        cursor.close()
+            except Exception as e:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
+
+        def _handle_get_learning_memories(self) -> None:
+            """Return all active learning rules taught to the AI."""
+            repo = SqliteTransactionRepository(database_path=db_path)
+            try:
+                rules = repo.get_memory_rules()
+                result = [
+                    {
+                        "id": r.id,
+                        "pattern": r.pattern,
+                        "canonical_merchant": r.canonical_merchant,
+                        "category": r.category.value,
+                        "user_label": r.user_label,
+                        "match_count": r.match_count,
+                        "created_at": r.created_at.strftime("%Y-%m-%d"),
+                    }
+                    for r in rules
+                ]
+                self._send_json(HTTPStatus.OK, {"memories": result, "total": len(result)})
+            except Exception as e:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
+
+        def _handle_post_learning_teach(self) -> None:
+            """Learn a new pattern and reclassify matching transactions."""
+            content_length = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_length).decode("utf-8")
+            data = json.loads(raw_body)
+
+            transaction_id = data.get("transaction_id", "")
+            pattern = data.get("pattern", "").strip().upper()
+            canonical_merchant = data.get("canonical_merchant", "").strip()
+            category_str = data.get("category", "SERVICES").strip()
+            user_label = data.get("user_label", canonical_merchant).strip()
+
+            if not pattern:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "pattern is required"})
+                return
+
+            repo = SqliteTransactionRepository(database_path=db_path)
+            try:
+                spend_cat = SpendCategory(category_str)
+            except ValueError:
+                spend_cat = SpendCategory.SERVICES
+
+            rule_id = f"rule_{uuid.uuid4().hex[:8]}"
+            rule = MerchantMemoryRule(
+                id=rule_id,
+                pattern=pattern,
+                canonical_merchant=canonical_merchant or pattern.title(),
+                category=spend_cat,
+                user_label=user_label or canonical_merchant or pattern.title(),
+                created_at=datetime.now(timezone.utc),
+                match_count=1,
+            )
+
+            try:
+                repo.save_memory_rule(rule)
+
+                with repo.get_connection() as conn:
+                    cursor = conn.cursor()
+                    try:
+                        cursor.execute(
+                            """
+                            UPDATE transactions
+                            SET merchant_name = ?, category = ?, merchant_confidence = 1.0
+                            WHERE UPPER(raw_description) LIKE '%' || ? || '%'
+                            """,
+                            (rule.canonical_merchant, rule.category.value, pattern),
+                        )
+                        updated_count = cursor.rowcount
+                        conn.commit()
+                    finally:
+                        cursor.close()
+
+                self._send_json(HTTPStatus.OK, {
+                    "success": True,
+                    "message": f"Memória aprendida! {updated_count} transações atualizadas.",
+                    "rule": {
+                        "id": rule.id,
+                        "pattern": rule.pattern,
+                        "canonical_merchant": rule.canonical_merchant,
+                        "category": rule.category.value,
+                        "user_label": rule.user_label,
+                    }
+                })
             except Exception as e:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 

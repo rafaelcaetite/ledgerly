@@ -11,6 +11,7 @@ from typing import Any, Generator, List, Optional, Sequence, Union
 from src.domain.entities import (
     CleanMerchant,
     EnrichedTransaction,
+    MerchantMemoryRule,
     RawTransaction,
     RecurringExpense,
     SpendCategory,
@@ -42,6 +43,17 @@ CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);
 CREATE INDEX IF NOT EXISTS idx_transactions_merchant_name ON transactions(merchant_name);
 CREATE INDEX IF NOT EXISTS idx_transactions_merchant_posted ON transactions(merchant_name, posted_at, amount, category, type);
 CREATE INDEX IF NOT EXISTS idx_transactions_debit_recurring ON transactions(type, merchant_name, posted_at, amount, category);
+
+CREATE TABLE IF NOT EXISTS merchant_memory (
+    id TEXT PRIMARY KEY,
+    pattern TEXT NOT NULL UNIQUE,
+    canonical_merchant TEXT NOT NULL,
+    category TEXT NOT NULL,
+    user_label TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    match_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_merchant_memory_pattern ON merchant_memory(pattern);
 """
 
 _INSERT_QUERY = """
@@ -362,3 +374,133 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
             interval_tolerance_days=interval_tolerance_days,
             amount_tolerance_pct=amount_tolerance_pct,
         )
+
+    def save_memory_rule(self, rule: MerchantMemoryRule) -> None:
+        """Persist or update an active learning memory rule taught by the user."""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        """
+                        INSERT INTO merchant_memory (
+                            id, pattern, canonical_merchant, category, user_label, created_at, match_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(pattern) DO UPDATE SET
+                            canonical_merchant = excluded.canonical_merchant,
+                            category = excluded.category,
+                            user_label = excluded.user_label;
+                        """,
+                        (
+                            rule.id,
+                            rule.pattern.strip().upper(),
+                            rule.canonical_merchant.strip(),
+                            rule.category.value,
+                            rule.user_label.strip(),
+                            _to_iso_utc(rule.created_at),
+                            rule.match_count,
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    cursor.close()
+        except sqlite3.Error as e:
+            raise RepositoryException(f"Failed to save merchant memory rule: {e}") from e
+
+    def get_memory_rules(self) -> Sequence[MerchantMemoryRule]:
+        """Retrieve all active learning rules ordered by match count and creation date."""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        """
+                        SELECT id, pattern, canonical_merchant, category, user_label, created_at, match_count
+                        FROM merchant_memory
+                        ORDER BY match_count DESC, created_at DESC
+                        """
+                    )
+                    rules: List[MerchantMemoryRule] = []
+                    for row in cursor.fetchall():
+                        rules.append(
+                            MerchantMemoryRule(
+                                id=row["id"],
+                                pattern=row["pattern"],
+                                canonical_merchant=row["canonical_merchant"],
+                                category=SpendCategory(row["category"]),
+                                user_label=row["user_label"],
+                                created_at=_from_iso_utc(row["created_at"]),
+                                match_count=int(row["match_count"]),
+                            )
+                        )
+                    return rules
+                finally:
+                    cursor.close()
+        except sqlite3.Error as e:
+            raise RepositoryException(f"Failed to query merchant memory rules: {e}") from e
+
+    def find_memory_match(self, raw_description: str) -> Optional[MerchantMemoryRule]:
+        """Find a learned memory rule matching the raw description."""
+        normalized = raw_description.strip().upper()
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        """
+                        SELECT id, pattern, canonical_merchant, category, user_label, created_at, match_count
+                        FROM merchant_memory
+                        WHERE ? LIKE '%' || pattern || '%'
+                        ORDER BY LENGTH(pattern) DESC
+                        LIMIT 1
+                        """,
+                        (normalized,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        cursor.execute(
+                            "UPDATE merchant_memory SET match_count = match_count + 1 WHERE id = ?",
+                            (row["id"],),
+                        )
+                        conn.commit()
+                        return MerchantMemoryRule(
+                            id=row["id"],
+                            pattern=row["pattern"],
+                            canonical_merchant=row["canonical_merchant"],
+                            category=SpendCategory(row["category"]),
+                            user_label=row["user_label"],
+                            created_at=_from_iso_utc(row["created_at"]),
+                            match_count=int(row["match_count"]) + 1,
+                        )
+                    return None
+                finally:
+                    cursor.close()
+        except sqlite3.Error as e:
+            raise RepositoryException(f"Failed to search merchant memory match: {e}") from e
+
+    def update_transaction_classification(
+        self,
+        transaction_id: str,
+        merchant_name: str,
+        category: SpendCategory,
+        confidence: float = 1.0,
+    ) -> bool:
+        """Update the classification and merchant for an existing transaction."""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        """
+                        UPDATE transactions
+                        SET merchant_name = ?, category = ?, merchant_confidence = ?
+                        WHERE id = ?
+                        """,
+                        (merchant_name, category.value, confidence, transaction_id),
+                    )
+                    conn.commit()
+                    return cursor.rowcount > 0
+                finally:
+                    cursor.close()
+        except sqlite3.Error as e:
+            raise RepositoryException(f"Failed to update transaction classification: {e}") from e

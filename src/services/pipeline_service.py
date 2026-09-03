@@ -57,16 +57,42 @@ class PipelineService:
                 transactions=[],
             )
 
-        descriptions = [tx.raw_description for tx in raw_transactions]
-        classifications = self.classifier.classify_batch(descriptions)
+        from src.domain.entities import CleanMerchant, ClassificationResult
 
-        if len(classifications) != len(raw_transactions):
-            from src.domain.exceptions import ClassificationException
+        classifications: list[ClassificationResult] = [None] * len(raw_transactions)  # type: ignore
+        unmatched_indices: list[int] = []
+        unmatched_descriptions: list[str] = []
 
-            raise ClassificationException(
-                f"Classification result count mismatch: expected {len(raw_transactions)} items, "
-                f"got {len(classifications)}."
-            )
+        for idx, tx in enumerate(raw_transactions):
+            memory_rule = None
+            if hasattr(self.repository, "find_memory_match"):
+                memory_rule = self.repository.find_memory_match(tx.raw_description)
+
+            if memory_rule is not None:
+                clean_merchant = CleanMerchant(
+                    name=memory_rule.canonical_merchant,
+                    category=memory_rule.category,
+                    confidence=1.0,
+                )
+                classifications[idx] = ClassificationResult(
+                    merchant=clean_merchant,
+                    category=memory_rule.category,
+                )
+            else:
+                unmatched_indices.append(idx)
+                unmatched_descriptions.append(tx.raw_description)
+
+        if unmatched_descriptions:
+            unmatched_results = self.classifier.classify_batch(unmatched_descriptions)
+            if len(unmatched_results) != len(unmatched_descriptions):
+                from src.domain.exceptions import ClassificationException
+
+                raise ClassificationException(
+                    f"Classification result count mismatch: expected {len(unmatched_descriptions)} items, "
+                    f"got {len(unmatched_results)}."
+                )
+            for idx, res in zip(unmatched_indices, unmatched_results):
+                classifications[idx] = res
 
         now_utc = datetime.now(timezone.utc)
         enriched_transactions = [
