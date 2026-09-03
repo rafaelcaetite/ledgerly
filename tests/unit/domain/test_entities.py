@@ -7,7 +7,9 @@ from src.domain.entities import (
     ClassificationResult,
     EnrichedTransaction,
     RawTransaction,
+    RecurringExpense,
     SpendCategory,
+    SyntheticTransaction,
     TransactionType,
 )
 from src.domain.exceptions import DomainValidationError
@@ -252,4 +254,92 @@ def test_enriched_transaction_post_init_with_naive_datetime():
         processed_at=naive_processed,
     )
     assert enriched.processed_at.tzinfo == timezone.utc
+
+
+def test_synthetic_transaction():
+    dt = datetime(2023, 10, 1, 12, 0, 0, tzinfo=timezone.utc)
+    raw = RawTransaction.create(
+        source_account="acc_synth",
+        posted_at=dt,
+        amount=Decimal("35.00"),
+        type=TransactionType.DEBIT,
+        raw_description="PAG*PADARIA ESTRELA",
+    )
+    synth = SyntheticTransaction(
+        raw=raw,
+        ground_truth_merchant="Padaria Estrela",
+        ground_truth_category=SpendCategory.FOOD_AND_DINING,
+    )
+    assert synth.raw == raw
+    assert synth.ground_truth_merchant == "Padaria Estrela"
+    assert synth.ground_truth_category == SpendCategory.FOOD_AND_DINING
+
+    with pytest.raises(DomainValidationError):
+        SyntheticTransaction(
+            raw=raw,
+            ground_truth_merchant="",
+            ground_truth_category=SpendCategory.FOOD_AND_DINING,
+        )
+
+
+def test_recurring_expense_valid_and_validations():
+    rec = RecurringExpense(
+        merchant_name="Netflix",
+        category=SpendCategory.ENTERTAINMENT,
+        average_amount=Decimal("55.90"),
+        occurrences=3,
+        average_interval_days=30.2,
+        confidence=0.98,
+    )
+    assert rec.merchant_name == "Netflix"
+    assert rec.category == SpendCategory.ENTERTAINMENT
+    assert rec.average_amount == Decimal("55.90")
+    assert rec.occurrences == 3
+    assert rec.average_interval_days == 30.2
+    assert rec.confidence == 0.98
+
+    # Empty merchant name
+    with pytest.raises(DomainValidationError):
+        RecurringExpense(
+            merchant_name="  ",
+            category=SpendCategory.ENTERTAINMENT,
+            average_amount=Decimal("55.90"),
+            occurrences=2,
+            average_interval_days=30.0,
+            confidence=0.9,
+        )
+
+    # Invalid amount
+    with pytest.raises(DomainValidationError):
+        RecurringExpense(
+            merchant_name="Netflix",
+            category=SpendCategory.ENTERTAINMENT,
+            average_amount=Decimal("0.00"),
+            occurrences=2,
+            average_interval_days=30.0,
+            confidence=0.9,
+        )
+
+    # Less than 2 occurrences
+    with pytest.raises(DomainValidationError):
+        RecurringExpense(
+            merchant_name="Netflix",
+            category=SpendCategory.ENTERTAINMENT,
+            average_amount=Decimal("55.90"),
+            occurrences=1,
+            average_interval_days=30.0,
+            confidence=0.9,
+        )
+
+    # Invalid confidence
+    with pytest.raises(DomainValidationError):
+        RecurringExpense(
+            merchant_name="Netflix",
+            category=SpendCategory.ENTERTAINMENT,
+            average_amount=Decimal("55.90"),
+            occurrences=2,
+            average_interval_days=30.0,
+            confidence=-0.1,
+        )
+
 

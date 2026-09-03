@@ -162,3 +162,41 @@ class EnrichedTransaction:
     @property
     def raw_description(self) -> str:
         return self.raw.raw_description
+
+
+@dataclass(frozen=True)
+class SyntheticTransaction:
+    """Transaction generated artificially with realistic noise and ground truth labels."""
+
+    raw: RawTransaction
+    ground_truth_merchant: str
+    ground_truth_category: SpendCategory
+
+    def __post_init__(self) -> None:
+        if not self.ground_truth_merchant or not self.ground_truth_merchant.strip():
+            raise DomainValidationError("ground_truth_merchant must not be empty.")
+
+
+@dataclass(frozen=True)
+class RecurringExpense:
+    """Expense identified with approximate monthly regularity (~30 days) and regular value."""
+
+    merchant_name: str
+    category: SpendCategory
+    average_amount: Decimal
+    occurrences: int
+    average_interval_days: float
+    confidence: float
+
+    def __post_init__(self) -> None:
+        if not self.merchant_name or not self.merchant_name.strip():
+            raise DomainValidationError("merchant_name must not be empty.")
+        if self.average_amount <= Decimal("0"):
+            raise DomainValidationError("average_amount must be strictly positive (> 0).")
+        if self.occurrences < 2:
+            raise DomainValidationError("occurrences must be at least 2.")
+        if not (0.0 <= self.confidence <= 1.0):
+            raise DomainValidationError(
+                f"confidence must be between 0.0 and 1.0, got {self.confidence}"
+            )
+
