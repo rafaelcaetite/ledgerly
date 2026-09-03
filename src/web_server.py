@@ -83,6 +83,10 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 self._handle_get_analytics(query)
             elif path == "/api/recurring":
                 self._handle_get_recurring()
+            elif path == "/api/accounts":
+                self._handle_get_accounts()
+            elif path == "/api/transactions":
+                self._handle_get_transactions(query)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
@@ -119,7 +123,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
 
                         cursor.execute(
                             """
-                            SELECT id, merchant_name, category, posted_at, amount, type, merchant_confidence
+                            SELECT id, source_account, merchant_name, category, posted_at, amount, type, raw_description, merchant_confidence
                             FROM transactions
                             ORDER BY posted_at DESC
                             LIMIT 15
@@ -128,7 +132,9 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                         for r in cursor.fetchall():
                             recent_txs.append({
                                 "id": r["id"],
+                                "account": r["source_account"],
                                 "merchant_name": r["merchant_name"],
+                                "raw_description": r["raw_description"],
                                 "category": r["category"],
                                 "posted_at": r["posted_at"][:10],
                                 "amount": f"{Decimal(r['amount']):.2f}",
@@ -203,6 +209,114 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                     "total_monthly": f"{total_monthly:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
                     "items": items,
                 })
+            except Exception as e:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
+
+        def _handle_get_accounts(self) -> None:
+            """Retrieve connected bank accounts with balance and transaction counts."""
+            repo = SqliteTransactionRepository(database_path=db_path)
+            accounts_map: Dict[str, Dict[str, Any]] = {}
+
+            try:
+                with repo.get_connection() as conn:
+                    cursor = conn.cursor()
+                    try:
+                        cursor.execute(
+                            """
+                            SELECT source_account, type, amount, posted_at
+                            FROM transactions
+                            ORDER BY posted_at ASC
+                            """
+                        )
+                        for r in cursor.fetchall():
+                            acc_id = r["source_account"] or "conta_padrao"
+                            if acc_id not in accounts_map:
+                                name = acc_id.replace("_", " ").title()
+                                accounts_map[acc_id] = {
+                                    "id": acc_id,
+                                    "name": name,
+                                    "institution": "Nubank" if "nubank" in acc_id.lower() else "Banco Inter" if "inter" in acc_id.lower() else "Itaú" if "itau" in acc_id.lower() else "Banco Digital",
+                                    "balance": Decimal("0.00"),
+                                    "tx_count": 0,
+                                    "last_activity": r["posted_at"][:10],
+                                }
+                            acc = accounts_map[acc_id]
+                            acc["tx_count"] += 1
+                            amt = Decimal(r["amount"])
+                            if r["type"] == "CREDIT":
+                                acc["balance"] += amt
+                            else:
+                                acc["balance"] -= amt
+                            acc["last_activity"] = r["posted_at"][:10]
+                    finally:
+                        cursor.close()
+
+                result = []
+                for acc in accounts_map.values():
+                    bal = acc["balance"]
+                    bal_str = f"{bal:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+                    result.append({
+                        "id": acc["id"],
+                        "name": acc["name"],
+                        "institution": acc["institution"],
+                        "tx_count": acc["tx_count"],
+                        "balance": bal_str,
+                        "last_activity": acc["last_activity"],
+                    })
+
+                self._send_json(HTTPStatus.OK, {"accounts": result})
+            except Exception as e:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
+
+        def _handle_get_transactions(self, query: Dict[str, Any]) -> None:
+            """Retrieve full transaction list with search and filters."""
+            repo = SqliteTransactionRepository(database_path=db_path)
+            limit = int(query.get("limit", [100])[0])
+            search = query.get("search", [""])[0].strip().lower()
+            category_filter = query.get("category", [""])[0].strip()
+            type_filter = query.get("type", [""])[0].strip().upper()
+
+            try:
+                with repo.get_connection() as conn:
+                    cursor = conn.cursor()
+                    try:
+                        sql = """
+                            SELECT id, source_account, merchant_name, category, posted_at, amount, type, raw_description, merchant_confidence
+                            FROM transactions
+                            WHERE 1=1
+                        """
+                        params: List[Any] = []
+                        if category_filter:
+                            sql += " AND category = ?"
+                            params.append(category_filter)
+                        if type_filter in ("DEBIT", "CREDIT"):
+                            sql += " AND type = ?"
+                            params.append(type_filter)
+                        if search:
+                            sql += " AND (LOWER(merchant_name) LIKE ? OR LOWER(raw_description) LIKE ?)"
+                            params.append(f"%{search}%")
+                            params.append(f"%{search}%")
+
+                        sql += " ORDER BY posted_at DESC LIMIT ?"
+                        params.append(limit)
+
+                        cursor.execute(sql, params)
+                        txs = []
+                        for r in cursor.fetchall():
+                            txs.append({
+                                "id": r["id"],
+                                "account": r["source_account"],
+                                "merchant_name": r["merchant_name"],
+                                "raw_description": r["raw_description"],
+                                "category": r["category"],
+                                "posted_at": r["posted_at"][:10],
+                                "amount": f"{Decimal(r['amount']):.2f}",
+                                "type": r["type"],
+                                "confidence": float(r["merchant_confidence"]),
+                            })
+                        self._send_json(HTTPStatus.OK, {"transactions": txs})
+                    finally:
+                        cursor.close()
             except Exception as e:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
