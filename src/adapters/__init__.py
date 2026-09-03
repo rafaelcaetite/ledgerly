@@ -1,0 +1,1 @@
+"""Adapters implementing port interfaces."""
