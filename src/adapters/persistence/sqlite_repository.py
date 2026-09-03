@@ -41,6 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_transactions_posted_at ON transactions(posted_at)
 CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);
 CREATE INDEX IF NOT EXISTS idx_transactions_merchant_name ON transactions(merchant_name);
 CREATE INDEX IF NOT EXISTS idx_transactions_merchant_posted ON transactions(merchant_name, posted_at, amount, category, type);
+CREATE INDEX IF NOT EXISTS idx_transactions_debit_recurring ON transactions(type, merchant_name, posted_at, amount, category);
 """
 
 _INSERT_QUERY = """

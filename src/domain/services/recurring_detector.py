@@ -70,7 +70,7 @@ class RecurringExpenseDetector:
                 next_amt = sorted_amounts[i + 1]
                 if cur_amt <= Decimal("0.00"):
                     continue
-                if (next_amt - cur_amt) / cur_amt <= decimal_tolerance:
+                if (next_amt - cur_amt) <= cur_amt * decimal_tolerance:
                     has_amount_pair = True
                     break
 
@@ -117,11 +117,13 @@ class RecurringExpenseDetector:
     ) -> List[List[ExpenseCandidate]]:
         """Find valid recurrence chains within a merchant's transaction history."""
         completed_chains: List[List[ExpenseCandidate]] = []
-        active_chains: List[List[ExpenseCandidate]] = []
+        # Stores tuples of (chain, base_amt, max_delta)
+        active_chains: List[tuple[List[ExpenseCandidate], Decimal, Decimal]] = []
 
         for tx in sorted_txs:
             matched_any = False
-            for chain in active_chains:
+            for chain_entry in active_chains:
+                chain, base_amt, max_delta = chain_entry
                 last_tx = chain[-1]
                 days_diff = (tx.posted_date - last_tx.posted_date).days
 
@@ -129,21 +131,17 @@ class RecurringExpenseDetector:
                     continue
 
                 if min_interval <= days_diff <= max_interval:
-                    base_amt = chain[0].amount
-                    if base_amt <= Decimal("0.00"):
-                        continue
-                    diff_pct = abs(tx.amount - base_amt) / base_amt
-                    if diff_pct <= decimal_tolerance:
+                    if abs(tx.amount - base_amt) <= max_delta:
                         chain.append(tx)
                         matched_any = True
                         break
 
             if not matched_any:
-                # Start a new chain candidate
-                if len(active_chains) < _MAX_CHAINS_PER_MERCHANT:
-                    active_chains.append([tx])
+                if len(active_chains) < _MAX_CHAINS_PER_MERCHANT and tx.amount > Decimal("0.00"):
+                    max_delta = tx.amount * decimal_tolerance
+                    active_chains.append(([tx], tx.amount, max_delta))
 
-        for chain in active_chains:
+        for chain, _, _ in active_chains:
             if len(chain) >= min_occurrences:
                 completed_chains.append(chain)
 
