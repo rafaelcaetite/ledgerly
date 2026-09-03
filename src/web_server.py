@@ -29,7 +29,6 @@ from src.services.benchmark_service import BenchmarkService
 from src.services.pipeline_service import PipelineService
 
 logger = logging.getLogger("ledgerly.web")
-STATIC_HTML_PATH = Path(__file__).parent / "static" / "index.html"
 
 
 def create_handler(db_path: str = "ledgerly.db") -> type:
@@ -61,13 +60,23 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
             self.end_headers()
 
         def do_GET(self) -> None:
-            """Handle GET requests for static frontend and REST endpoints."""
+            """Handle GET requests for API status and REST endpoints."""
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
 
-            if path in ("/", "/index.html"):
-                self._handle_static_html()
+            if path in ("/", "/api"):
+                self._send_json(HTTPStatus.OK, {
+                    "service": "Ledgerly REST API Engine",
+                    "status": "online",
+                    "endpoints": [
+                        "/api/overview",
+                        "/api/analytics",
+                        "/api/recurring",
+                        "/api/ingest",
+                        "/api/benchmark",
+                    ],
+                })
             elif path == "/api/overview":
                 self._handle_get_overview()
             elif path == "/api/analytics":
@@ -88,19 +97,6 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 self._handle_post_benchmark()
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
-
-        def _handle_static_html(self) -> None:
-            """Serve index.html with glassmorphism UI."""
-            if not STATIC_HTML_PATH.exists():
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Frontend template not found"})
-                return
-
-            html_bytes = STATIC_HTML_PATH.read_bytes()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html_bytes)))
-            self.end_headers()
-            self.wfile.write(html_bytes)
 
         def _handle_get_overview(self) -> None:
             """Retrieve wallet balance, consolidated monthly spend, and recent transactions."""

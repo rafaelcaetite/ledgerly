@@ -307,19 +307,29 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
         """Detect recurring monthly expenses (~30 days) by querying debit transactions and delegating to domain service."""
         try:
             with self.get_connection() as conn:
+                old_row_factory = conn.row_factory
+                conn.row_factory = None
                 cursor = conn.cursor()
                 try:
                     cursor.execute(
                         """
                         SELECT merchant_name, category, posted_at, amount
                         FROM transactions
-                        WHERE type = 'DEBIT'
+                        WHERE type = 'DEBIT' AND merchant_name IN (
+                            SELECT merchant_name
+                            FROM transactions
+                            WHERE type = 'DEBIT'
+                            GROUP BY merchant_name
+                            HAVING COUNT(*) >= ?
+                        )
                         ORDER BY merchant_name ASC, posted_at ASC
-                        """
+                        """,
+                        (min_occurrences,),
                     )
                     rows = cursor.fetchall()
                 finally:
                     cursor.close()
+                    conn.row_factory = old_row_factory
         except sqlite3.Error as e:
             raise RepositoryException(
                 f"Failed to retrieve transactions for recurring analysis: {e}"
@@ -331,12 +341,13 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
         candidates: List[ExpenseCandidate] = []
         try:
             for r in rows:
+                s = r[2]
                 candidates.append(
                     ExpenseCandidate(
-                        posted_date=date.fromisoformat(r[2][:10]),
+                        posted_date=date(int(s[:4]), int(s[5:7]), int(s[8:10])),
                         amount=Decimal(r[3]),
                         merchant_name=r[0],
-                        category=SpendCategory(r[1]),
+                        category=r[1],
                     )
                 )
         except (ValueError, InvalidOperation) as e:

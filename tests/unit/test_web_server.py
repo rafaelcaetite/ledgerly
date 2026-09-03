@@ -65,14 +65,14 @@ def running_server(test_db_path: str):
     server.server_close()
 
 
-def test_get_static_html(running_server: str) -> None:
-    """GET / serves the mobile glassmorphism index.html."""
+def test_get_api_root(running_server: str) -> None:
+    """GET / serves the JSON API status."""
     with urlopen(f"{running_server}/") as res:
         assert res.status == 200
-        content = res.read().decode("utf-8")
-        assert "Ledgerly" in content
-        assert "ambient-mesh" in content
-        assert "glass-card" in content
+        data = json.loads(res.read().decode("utf-8"))
+        assert data["service"] == "Ledgerly REST API Engine"
+        assert data["status"] == "online"
+        assert "/api/overview" in data["endpoints"]
 
 
 def test_get_overview(running_server: str) -> None:

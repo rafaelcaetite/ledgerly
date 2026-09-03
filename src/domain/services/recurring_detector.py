@@ -23,7 +23,7 @@ class ExpenseCandidate:
     posted_date: date
     amount: Decimal
     merchant_name: str
-    category: SpendCategory
+    category: SpendCategory | str
 
 
 class RecurringExpenseDetector:
@@ -44,7 +44,7 @@ class RecurringExpenseDetector:
         if not candidates or min_occurrences < 2:
             return []
 
-        # 1. Group candidates by canonical merchant name
+        # Group candidates by merchant
         merchant_groups: Dict[str, List[ExpenseCandidate]] = {}
         for c in candidates:
             merchant_groups.setdefault(c.merchant_name, []).append(c)
@@ -59,8 +59,13 @@ class RecurringExpenseDetector:
             if len(group) < min_occurrences:
                 continue
 
-            # Sort chronologically
-            sorted_txs = sorted(group, key=lambda c: c.posted_date)
+            # Check if group is already sorted chronologically
+            is_sorted = True
+            for i in range(len(group) - 1):
+                if group[i].posted_date > group[i + 1].posted_date:
+                    is_sorted = False
+                    break
+            sorted_txs = group if is_sorted else sorted(group, key=lambda c: c.posted_date)
 
             # Fast check: are there at least two transactions with similar amounts?
             sorted_amounts = sorted(t.amount for t in sorted_txs)
@@ -196,7 +201,8 @@ class RecurringExpenseDetector:
         # Most common category in chain
         categories = [c.category for c in chain]
         category_counts = Counter(categories)
-        dominant_category = category_counts.most_common(1)[0][0]
+        cat_val = category_counts.most_common(1)[0][0]
+        dominant_category = cat_val if isinstance(cat_val, SpendCategory) else SpendCategory(cat_val)
 
         # Calculate confidence
         if avg_amount > Decimal("0.00"):
