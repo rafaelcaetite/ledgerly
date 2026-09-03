@@ -96,8 +96,9 @@ class BenchmarkService:
                 false_positives[pred_category] += 1
                 false_negatives[gt_category] += 1
 
+        actual_count = len(transactions)
         total_correct = sum(true_positives.values())
-        accuracy = total_correct / count if count > 0 else 0.0
+        accuracy = total_correct / actual_count if actual_count > 0 else 0.0
 
         precision_by_category: Dict[SpendCategory, float] = {}
         recall_by_category: Dict[SpendCategory, float] = {}
@@ -113,10 +114,12 @@ class BenchmarkService:
             precision_by_category[cat] = precision
             recall_by_category[cat] = recall
 
-        average_latency_ms = (total_latency_seconds / count) * 1000.0
+        average_latency_ms = (
+            (total_latency_seconds / actual_count) * 1000.0 if actual_count > 0 else 0.0
+        )
 
         return BenchmarkReport(
-            total_samples=count,
+            total_samples=actual_count,
             accuracy=accuracy,
             precision_by_category=precision_by_category,
             recall_by_category=recall_by_category,

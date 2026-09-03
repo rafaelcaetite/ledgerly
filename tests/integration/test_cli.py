@@ -478,12 +478,12 @@ def test_cli_recurring_subcommand(tmp_path):
     ]
     res = subprocess.run(cmd_recurring, capture_output=True, text=True)
     assert res.returncode == 0, f"Recurring failed: {res.stderr}"
-    assert "RECURRING EXPENSES & SUBSCRIPTIONS" in res.stdout
+    assert "RECURRING EXPENSES REPORT" in res.stdout
     assert "Netflix" in res.stdout
     assert "ENTERTAINMENT" in res.stdout
     assert "55.90" in res.stdout
     assert "3" in res.stdout  # 3 occurrences
-    assert "Total Subscriptions:  1 active" in res.stdout
+    assert "Total Recurring Expenses:  1 active" in res.stdout
 
 
 def test_cli_recurring_in_process_empty_db(tmp_path, capsys):
@@ -494,7 +494,7 @@ def test_cli_recurring_in_process_empty_db(tmp_path, capsys):
     exit_code = main(["recurring", "--db", str(db_file)])
     assert exit_code == 0
     captured = capsys.readouterr()
-    assert "RECURRING EXPENSES & SUBSCRIPTIONS" in captured.out
+    assert "RECURRING EXPENSES REPORT" in captured.out
     assert "No recurring expenses detected." in captured.out
 
 

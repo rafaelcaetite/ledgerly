@@ -84,10 +84,12 @@ class RawTransaction:
             raise DomainValidationError("source_account must not be empty.")
         if not raw_description or not raw_description.strip():
             raise DomainValidationError("raw_description must not be empty.")
-        if amount <= Decimal("0"):
+        if not isinstance(amount, Decimal) or amount.is_nan() or amount.is_infinite() or amount <= Decimal("0"):
             raise DomainValidationError(
-                f"Transaction amount must be strictly positive (> 0), got {amount}."
+                f"Transaction amount must be strictly positive and finite (> 0), got {amount}."
             )
+
+        quantized_amount = amount.quantize(Decimal("0.01"))
 
         # Standardize posted_at to timezone-aware UTC
         if posted_at.tzinfo is None:
@@ -99,7 +101,7 @@ class RawTransaction:
         # source_account, ISO-8601 UTC timestamp, 2-decimal quantized amount, normalized uppercase type and description.
         source_account_clean = source_account.strip()
         timestamp_str = utc_posted_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        amount_str = f"{amount.quantize(Decimal('0.01')):.2f}"
+        amount_str = f"{quantized_amount:.2f}"
         type_str = type.value.upper()
         norm_desc = raw_description.strip().upper()
 
@@ -110,7 +112,7 @@ class RawTransaction:
             id=deterministic_id,
             source_account=source_account_clean,
             posted_at=utc_posted_at,
-            amount=amount,
+            amount=quantized_amount,
             type=type,
             raw_description=raw_description.strip(),
         )
@@ -195,6 +197,10 @@ class RecurringExpense:
             raise DomainValidationError("average_amount must be strictly positive (> 0).")
         if self.occurrences < 2:
             raise DomainValidationError("occurrences must be at least 2.")
+        if self.average_interval_days <= 0.0:
+            raise DomainValidationError(
+                f"average_interval_days must be strictly positive, got {self.average_interval_days}"
+            )
         if not (0.0 <= self.confidence <= 1.0):
             raise DomainValidationError(
                 f"confidence must be between 0.0 and 1.0, got {self.confidence}"

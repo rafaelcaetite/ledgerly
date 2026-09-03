@@ -78,7 +78,7 @@ class TransactionRepositoryPort(Protocol):
         interval_tolerance_days: int = 5,
         amount_tolerance_pct: float = 0.05,
     ) -> Sequence[RecurringExpense]:
-        """Detect recurring monthly expenses and subscriptions (~30 days).
+        """Detect recurring monthly expenses (~30 days).
 
         Args:
             min_occurrences: Minimum number of occurrences required to classify as recurring.

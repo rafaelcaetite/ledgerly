@@ -247,7 +247,7 @@ def test_benchmark_service_integration_with_synthetic_generator_and_heuristic():
     report = service.run_benchmark(count=50, noise_level=0.1)
 
     assert report.total_samples == 50
-    assert 0.0 <= report.accuracy <= 1.0
+    assert report.accuracy >= 0.70
     assert report.average_latency_ms >= 0.0
     assert len(report.precision_by_category) > 0
     assert len(report.recall_by_category) > 0

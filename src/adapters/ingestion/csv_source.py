@@ -1,15 +1,17 @@
 """CSV transaction source adapter with flexible schema mapping and resilient parsing."""
 
 import csv
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
-import io
+from decimal import Decimal
 import logging
 from pathlib import Path
 import re
-from typing import List, Optional, Sequence, TextIO, Tuple, Union
+from typing import BinaryIO, List, Optional, Sequence, TextIO, Tuple, Union
 import unicodedata
 
+from src.adapters.ingestion.common import read_source_text
+from src.adapters.ingestion.parsers import parse_currency_decimal
 from src.domain.entities import RawTransaction, TransactionType
 from src.domain.exceptions import DomainValidationError, ParsingException
 from src.ports.transaction_source import TransactionSourcePort
@@ -93,6 +95,20 @@ def _normalize_header(header: str) -> str:
     return text.lower()
 
 
+@dataclass(frozen=True)
+class _CsvColumnMapping:
+    """Resolved indices of essential and optional CSV columns."""
+
+    date_idx: int
+    amount_idx: int
+    desc_idx: int
+    type_idx: Optional[int]
+
+    @property
+    def max_required_idx(self) -> int:
+        return max(self.date_idx, self.amount_idx, self.desc_idx, self.type_idx or 0)
+
+
 class CsvTransactionSource(TransactionSourcePort):
     """Flexible CSV source supporting variable headers, formats, and resilient error handling."""
 
@@ -119,7 +135,6 @@ class CsvTransactionSource(TransactionSourcePort):
             except ValueError:
                 continue
 
-        # Try ISO format directly
         try:
             parsed = datetime.fromisoformat(raw_str)
             if parsed.tzinfo is None:
@@ -129,40 +144,8 @@ class CsvTransactionSource(TransactionSourcePort):
             return None
 
     def _parse_amount(self, raw_str: str) -> Optional[Decimal]:
-        """Parse decimal amount handling Brazilian (1.234,56) and US (1234.56) notations."""
-        text = raw_str.strip()
-        text = re.sub(r"[R$\s]", "", text)
-
-        # Handle parentheses format for negative numbers e.g. (10.50) -> -10.50
-        is_negative_parens = False
-        if text.startswith("(") and text.endswith(")"):
-            is_negative_parens = True
-            text = text[1:-1].strip()
-
-        if not text:
-            return None
-
-        # Determine comma/period roles
-        if "," in text and "." in text:
-            comma_idx = text.rfind(",")
-            dot_idx = text.rfind(".")
-            if comma_idx > dot_idx:
-                # Brazilian: 1.234,56 -> 1234.56
-                text = text.replace(".", "").replace(",", ".")
-            else:
-                # US: 1,234.56 -> 1234.56
-                text = text.replace(",", "")
-        elif "," in text:
-            # Brazilian decimal separator: 25,50 -> 25.50
-            text = text.replace(",", ".")
-
-        try:
-            val = Decimal(text)
-            if is_negative_parens:
-                val = -abs(val)
-            return val
-        except InvalidOperation:
-            return None
+        """Delegate currency parsing to unified robust parser."""
+        return parse_currency_decimal(raw_str)
 
     def _determine_transaction_type(
         self,
@@ -175,9 +158,9 @@ class CsvTransactionSource(TransactionSourcePort):
 
         if type_str:
             clean_type = _normalize_header(type_str)
-            if clean_type in ("credito", "credit", "c", "entrada", "receita", "deposito"):
+            if clean_type in ("credito", "credit", "c", "cr", "entrada", "receita", "deposito"):
                 return abs_amount, TransactionType.CREDIT
-            if clean_type in ("debito", "debit", "d", "saida", "despesa", "compra"):
+            if clean_type in ("debito", "debit", "d", "db", "saida", "despesa", "compra"):
                 return abs_amount, TransactionType.DEBIT
 
         if raw_decimal < Decimal("0"):
@@ -189,37 +172,115 @@ class CsvTransactionSource(TransactionSourcePort):
 
         return abs_amount, TransactionType.DEBIT
 
+    def _resolve_column_indices(self, header_row: Sequence[str]) -> _CsvColumnMapping:
+        """Identify column positions from normalized header names."""
+        date_idx: Optional[int] = None
+        amount_idx: Optional[int] = None
+        desc_idx: Optional[int] = None
+        type_idx: Optional[int] = None
+
+        for idx, col in enumerate(header_row):
+            norm = _normalize_header(col)
+            if norm in _DATE_ALIASES and date_idx is None:
+                date_idx = idx
+            elif norm in _AMOUNT_ALIASES and amount_idx is None:
+                amount_idx = idx
+            elif norm in _DESC_ALIASES and desc_idx is None:
+                desc_idx = idx
+            elif norm in _TYPE_ALIASES and type_idx is None:
+                type_idx = idx
+
+        if date_idx is None or amount_idx is None or desc_idx is None:
+            raise ParsingException(
+                "Could not detect required columns (date, amount, description) in CSV header."
+            )
+
+        return _CsvColumnMapping(
+            date_idx=date_idx,
+            amount_idx=amount_idx,
+            desc_idx=desc_idx,
+            type_idx=type_idx,
+        )
+
+    def _parse_row(
+        self,
+        row_idx: int,
+        row: Sequence[str],
+        mapping: _CsvColumnMapping,
+        source_account: str,
+    ) -> Optional[RawTransaction]:
+        """Parse an individual row into a RawTransaction or None if row is corrupt/ignorable."""
+        if not row or all(not cell.strip() for cell in row):
+            return None
+
+        if len(row) <= mapping.max_required_idx:
+            logger.warning(
+                "Skipping corrupted CSV row %d: expected at least %d columns, got %d. Row: %s",
+                row_idx,
+                mapping.max_required_idx + 1,
+                len(row),
+                row,
+            )
+            return None
+
+        raw_date_str = row[mapping.date_idx].strip()
+        raw_amount_str = row[mapping.amount_idx].strip()
+        raw_desc_str = row[mapping.desc_idx].strip()
+        raw_type_str = (
+            row[mapping.type_idx].strip()
+            if mapping.type_idx is not None and len(row) > mapping.type_idx
+            else None
+        )
+
+        if not raw_desc_str:
+            logger.warning("Skipping CSV row %d: empty description.", row_idx)
+            return None
+
+        parsed_date = self._parse_date(raw_date_str)
+        if parsed_date is None:
+            logger.warning(
+                "Skipping CSV row %d: invalid date format '%s'.",
+                row_idx,
+                raw_date_str,
+            )
+            return None
+
+        raw_amount = self._parse_amount(raw_amount_str)
+        if raw_amount is None or raw_amount == Decimal("0"):
+            logger.warning(
+                "Skipping CSV row %d: invalid or zero amount '%s'.",
+                row_idx,
+                raw_amount_str,
+            )
+            return None
+
+        amount, tx_type = self._determine_transaction_type(
+            raw_amount, raw_type_str, raw_desc_str
+        )
+
+        try:
+            return RawTransaction.create(
+                source_account=source_account,
+                posted_at=parsed_date,
+                amount=amount,
+                type=tx_type,
+                raw_description=raw_desc_str,
+            )
+        except DomainValidationError as e:
+            logger.warning(
+                "Skipping CSV row %d due to domain validation error: %s",
+                row_idx,
+                e,
+            )
+            return None
+
     def load_transactions(
         self,
-        source: Union[Path, TextIO, str],
+        source: Union[Path, TextIO, BinaryIO, str],
         source_account: str,
     ) -> Sequence[RawTransaction]:
-        """Load and extract raw transactions from CSV."""
-        text_content: str
-        if isinstance(source, Path):
-            if not source.exists():
-                raise ParsingException(f"File not found: {source}")
-            try:
-                text_content = source.read_text(encoding="utf-8-sig")
-            except UnicodeDecodeError:
-                text_content = source.read_text(encoding="latin-1")
-        elif isinstance(source, str):
-            # Check if source is a path to a file
-            potential_path = Path(source)
-            if potential_path.suffix.lower() == ".csv" or potential_path.exists():
-                if not potential_path.exists():
-                    raise ParsingException(f"File not found: {source}")
-                try:
-                    text_content = potential_path.read_text(encoding="utf-8-sig")
-                except UnicodeDecodeError:
-                    text_content = potential_path.read_text(encoding="latin-1")
-            else:
-                text_content = source
-        elif hasattr(source, "read"):
-            text_content = source.read()
-        else:
-            raise ParsingException(f"Unsupported source type: {type(source)}")
-
+        """Load and extract raw transactions from CSV safely and resiliently."""
+        text_content = read_source_text(source, expected_extension=".csv")
         if not text_content.strip():
             return []
 
@@ -235,90 +296,12 @@ class CsvTransactionSource(TransactionSourcePort):
         except StopIteration:
             return []
 
-        date_col_idx: Optional[int] = None
-        amount_col_idx: Optional[int] = None
-        desc_col_idx: Optional[int] = None
-        type_col_idx: Optional[int] = None
-
-        for idx, col in enumerate(header_row):
-            norm = _normalize_header(col)
-            if norm in _DATE_ALIASES and date_col_idx is None:
-                date_col_idx = idx
-            elif norm in _AMOUNT_ALIASES and amount_col_idx is None:
-                amount_col_idx = idx
-            elif norm in _DESC_ALIASES and desc_col_idx is None:
-                desc_col_idx = idx
-            elif norm in _TYPE_ALIASES and type_col_idx is None:
-                type_col_idx = idx
-
-        if date_col_idx is None or amount_col_idx is None or desc_col_idx is None:
-            raise ParsingException(
-                "Could not detect required columns (date, amount, description) in CSV header."
-            )
+        mapping = self._resolve_column_indices(header_row)
 
         transactions: List[RawTransaction] = []
-        max_idx = max(date_col_idx, amount_col_idx, desc_col_idx, type_col_idx or 0)
-
         for row_idx, row in enumerate(reader, start=2):
-            if not row or all(not cell.strip() for cell in row):
-                continue
-
-            if len(row) <= max_idx:
-                logger.warning(
-                    "Skipping corrupted CSV row %d: expected at least %d columns, got %d. Row: %s",
-                    row_idx,
-                    max_idx + 1,
-                    len(row),
-                    row,
-                )
-                continue
-
-            raw_date_str = row[date_col_idx].strip()
-            raw_amount_str = row[amount_col_idx].strip()
-            raw_desc_str = row[desc_col_idx].strip()
-            raw_type_str = row[type_col_idx].strip() if type_col_idx is not None and len(row) > type_col_idx else None
-
-            if not raw_desc_str:
-                logger.warning("Skipping CSV row %d: empty description.", row_idx)
-                continue
-
-            parsed_date = self._parse_date(raw_date_str)
-            if parsed_date is None:
-                logger.warning(
-                    "Skipping CSV row %d: invalid date format '%s'.",
-                    row_idx,
-                    raw_date_str,
-                )
-                continue
-
-            raw_amount = self._parse_amount(raw_amount_str)
-            if raw_amount is None or raw_amount == Decimal("0"):
-                logger.warning(
-                    "Skipping CSV row %d: invalid or zero amount '%s'.",
-                    row_idx,
-                    raw_amount_str,
-                )
-                continue
-
-            amount, tx_type = self._determine_transaction_type(
-                raw_amount, raw_type_str, raw_desc_str
-            )
-
-            try:
-                tx = RawTransaction.create(
-                    source_account=source_account,
-                    posted_at=parsed_date,
-                    amount=amount,
-                    type=tx_type,
-                    raw_description=raw_desc_str,
-                )
+            tx = self._parse_row(row_idx, row, mapping, source_account)
+            if tx is not None:
                 transactions.append(tx)
-            except DomainValidationError as e:
-                logger.warning(
-                    "Skipping CSV row %d due to domain validation error: %s",
-                    row_idx,
-                    e,
-                )
-                continue
 
         return transactions

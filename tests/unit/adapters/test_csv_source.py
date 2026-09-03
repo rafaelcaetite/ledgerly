@@ -69,7 +69,7 @@ def test_load_from_stringio():
 
     assert len(txs) == 2
     assert txs[0].amount == Decimal("100.50")
-    assert txs[0].type in (TransactionType.DEBIT, TransactionType.CREDIT)
+    assert txs[0].type == TransactionType.DEBIT
     assert txs[1].amount == Decimal("50.00")
     assert txs[1].type == TransactionType.DEBIT
 

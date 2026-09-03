@@ -2,9 +2,11 @@
 
 import json
 import logging
+import math
 import os
 import re
 import socket
+import time
 from typing import Any, List, Optional, Sequence
 import urllib.error
 import urllib.request
@@ -18,7 +20,11 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MODEL = "claude-3-5-sonnet-20241022"
 _API_URL = "https://api.anthropic.com/v1/messages"
 _ANTHROPIC_VERSION = "2023-06-01"
+_MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB limit
+_MAX_RETRIES = 3
+_INITIAL_BACKOFF = 0.5
 
+_API_KEY_MASK_PATTERN = re.compile(r"sk-ant-[a-zA-Z0-9_\-]+", re.IGNORECASE)
 _VALID_CATEGORIES = ", ".join(f'"{c.value}"' for c in SpendCategory)
 
 _SYSTEM_PROMPT = (
@@ -28,6 +34,14 @@ _SYSTEM_PROMPT = (
     "confidence score between 0.0 and 1.0.\n"
     f"Allowed spending categories: {_VALID_CATEGORIES}."
 )
+
+
+def _sanitize_message(text: str, secret: Optional[str] = None) -> str:
+    """Mask Anthropic API keys and secrets from logs and exception messages."""
+    sanitized = _API_KEY_MASK_PATTERN.sub("sk-ant-***REDACTED***", str(text))
+    if secret and secret.strip():
+        sanitized = sanitized.replace(secret.strip(), "***REDACTED***")
+    return sanitized
 
 
 class ClaudeMerchantClassifier(MerchantClassifierPort):
@@ -52,6 +66,15 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
         self._model = model
         self._timeout = timeout
         self._batch_size = max(1, batch_size)
+
+    def __repr__(self) -> str:
+        """Safe string representation masking the API key."""
+        masked_key = (
+            f"{self._api_key[:8]}...{self._api_key[-4:]}"
+            if self._api_key
+            else "(env/unset)"
+        )
+        return f"ClaudeMerchantClassifier(model={self._model!r}, api_key={masked_key!r}, timeout={self._timeout})"
 
     def _resolve_api_key(self) -> str:
         """Retrieve and validate the API key at call time."""
@@ -82,16 +105,15 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
     def _extract_json(self, raw_text: str) -> Any:
         """Extract and parse JSON payload from Claude response, handling optional markdown fences."""
         cleaned = raw_text.strip()
-        if cleaned.startswith("```"):
-            # Strip code fences e.g. ```json ... ```
-            match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
-            if match:
-                cleaned = match.group(1).strip()
+        # Search for fenced code blocks anywhere in the text
+        code_fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
+        if code_fence_match:
+            cleaned = code_fence_match.group(1).strip()
 
         try:
             return json.loads(cleaned)
         except json.JSONDecodeError as e:
-            # Attempt to find JSON array or object boundaries
+            # Attempt to find JSON array boundaries
             start_array = cleaned.find("[")
             end_array = cleaned.rfind("]")
             if start_array != -1 and end_array > start_array:
@@ -100,6 +122,7 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
                 except json.JSONDecodeError:
                     pass
 
+            # Attempt to find JSON object boundaries
             start_obj = cleaned.find("{")
             end_obj = cleaned.rfind("}")
             if start_obj != -1 and end_obj > start_obj:
@@ -108,8 +131,9 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
                 except json.JSONDecodeError:
                     pass
 
+            sanitized_raw = _sanitize_message(raw_text[:200])
             raise ClassificationException(
-                f"Failed to parse JSON from Claude response: {e}. Raw content: {raw_text[:200]}"
+                f"Failed to parse JSON from Claude response: {e}. Raw content: {sanitized_raw}"
             ) from e
 
     def _parse_item_result(
@@ -135,10 +159,13 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
             category = SpendCategory.UNCATEGORIZED
 
         try:
-            confidence = float(item.get("confidence", 0.8))
+            val = float(item.get("confidence", 0.8))
+            if not math.isfinite(val):
+                confidence = 0.5
+            else:
+                confidence = max(0.0, min(1.0, val))
         except (ValueError, TypeError):
             confidence = 0.5
-        confidence = max(0.0, min(1.0, confidence))
 
         clean_merchant = CleanMerchant(
             name=merchant_name,
@@ -151,7 +178,7 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
         )
 
     def _call_claude_api(self, prompt: str) -> str:
-        """Execute HTTP request against the Anthropic Messages API."""
+        """Execute HTTP request against the Anthropic Messages API with retries for transient errors."""
         api_key = self._resolve_api_key()
 
         payload = {
@@ -162,7 +189,6 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
             "messages": [{"role": "user", "content": prompt}],
         }
         body_bytes = json.dumps(payload).encode("utf-8")
-
         headers = {
             "Content-Type": "application/json",
             "X-Api-Key": api_key,
@@ -176,30 +202,62 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
             method="POST",
         )
 
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                resp_data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            error_msg = e.read().decode("utf-8", errors="replace") if hasattr(e, "read") else ""
-            raise ClassificationException(
-                f"HTTP {e.code} error from Anthropic API: {e.reason}. Details: {error_msg[:200]}"
-            ) from e
-        except urllib.error.URLError as e:
-            raise ClassificationException(
-                f"Network error communicating with Anthropic API: {e.reason}"
-            ) from e
-        except (TimeoutError, socket.timeout) as e:
-            raise ClassificationException(
-                f"Request to Anthropic API timed out after {self._timeout}s: {e}"
-            ) from e
-        except json.JSONDecodeError as e:
-            raise ClassificationException(
-                f"Failed to parse JSON response envelope from Anthropic API: {e}"
-            ) from e
-        except Exception as e:
-            raise ClassificationException(
-                f"Unexpected error communicating with Anthropic API: {e}"
-            ) from e
+        resp_data: Optional[dict] = None
+        for attempt in range(_MAX_RETRIES):
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    raw_bytes = resp.read(_MAX_RESPONSE_BYTES)
+                    resp_data = json.loads(raw_bytes.decode("utf-8"))
+                    break
+            except urllib.error.HTTPError as e:
+                # Retry on 429 Rate Limit and 5xx Server Errors
+                if e.code in (429, 500, 502, 503, 504) and attempt < _MAX_RETRIES - 1:
+                    sleep_time = _INITIAL_BACKOFF * (2**attempt)
+                    logger.warning(
+                        "Anthropic API HTTP %d. Retrying in %.2fs (attempt %d/%d)...",
+                        e.code,
+                        sleep_time,
+                        attempt + 1,
+                        _MAX_RETRIES,
+                    )
+                    time.sleep(sleep_time)
+                    continue
+
+                error_msg = e.read().decode("utf-8", errors="replace") if hasattr(e, "read") else ""
+                clean_msg = _sanitize_message(error_msg[:200], api_key)
+                clean_reason = _sanitize_message(str(e.reason), api_key)
+                raise ClassificationException(
+                    f"HTTP {e.code} error from Anthropic API: {clean_reason}. Details: {clean_msg}"
+                ) from None
+            except urllib.error.URLError as e:
+                if attempt < _MAX_RETRIES - 1:
+                    sleep_time = _INITIAL_BACKOFF * (2**attempt)
+                    time.sleep(sleep_time)
+                    continue
+                clean_reason = _sanitize_message(str(e.reason), api_key)
+                raise ClassificationException(
+                    f"Network error communicating with Anthropic API: {clean_reason}"
+                ) from None
+            except (TimeoutError, socket.timeout) as e:
+                if attempt < _MAX_RETRIES - 1:
+                    sleep_time = _INITIAL_BACKOFF * (2**attempt)
+                    time.sleep(sleep_time)
+                    continue
+                raise ClassificationException(
+                    f"Request to Anthropic API timed out after {self._timeout}s: {e}"
+                ) from None
+            except json.JSONDecodeError as e:
+                raise ClassificationException(
+                    f"Failed to parse JSON response envelope from Anthropic API: {e}"
+                ) from e
+            except Exception as e:
+                clean_e = _sanitize_message(str(e), api_key)
+                raise ClassificationException(
+                    f"Unexpected error communicating with Anthropic API: {clean_e}"
+                ) from None
+
+        if resp_data is None:
+            raise ClassificationException("Failed to obtain response from Anthropic API after retries.")
 
         content = resp_data.get("content", [])
         if not content or not isinstance(content, list):
@@ -224,7 +282,6 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
 
         all_results: List[ClassificationResult] = []
 
-        # Process in chunks according to batch_size
         for i in range(0, len(raw_descriptions), self._batch_size):
             chunk = raw_descriptions[i : i + self._batch_size]
             prompt = self._build_batch_prompt(chunk)

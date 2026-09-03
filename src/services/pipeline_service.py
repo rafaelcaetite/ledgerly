@@ -60,6 +60,14 @@ class PipelineService:
         descriptions = [tx.raw_description for tx in raw_transactions]
         classifications = self.classifier.classify_batch(descriptions)
 
+        if len(classifications) != len(raw_transactions):
+            from src.domain.exceptions import ClassificationException
+
+            raise ClassificationException(
+                f"Classification result count mismatch: expected {len(raw_transactions)} items, "
+                f"got {len(classifications)}."
+            )
+
         now_utc = datetime.now(timezone.utc)
         enriched_transactions = [
             EnrichedTransaction(

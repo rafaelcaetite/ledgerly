@@ -1,12 +1,20 @@
 """Resilient composite fallback classifier adapter adhering to ADR-0003."""
 
 import logging
+import re
 from typing import Sequence
 
 from src.domain.entities import ClassificationResult
 from src.ports.merchant_classifier import MerchantClassifierPort
 
 logger = logging.getLogger(__name__)
+
+_API_KEY_MASK_PATTERN = re.compile(r"sk-ant-[a-zA-Z0-9_\-]+", re.IGNORECASE)
+
+
+def _mask_secret(text: object) -> str:
+    """Mask secret tokens in error messages without importing other adapters."""
+    return _API_KEY_MASK_PATTERN.sub("sk-ant-***REDACTED***", str(text))
 
 
 class FallbackMerchantClassifier(MerchantClassifierPort):
@@ -35,10 +43,11 @@ class FallbackMerchantClassifier(MerchantClassifierPort):
         try:
             return self._primary.classify(raw_description)
         except Exception as e:
+            clean_error = _mask_secret(e)
             logger.warning(
                 "Primary classifier failed for '%s': %s. Falling back to %s.",
                 raw_description,
-                e,
+                clean_error,
                 type(self._fallback).__name__,
             )
             return self._fallback.classify(raw_description)
@@ -53,10 +62,11 @@ class FallbackMerchantClassifier(MerchantClassifierPort):
         try:
             return self._primary.classify_batch(raw_descriptions)
         except Exception as e:
+            clean_error = _mask_secret(e)
             logger.warning(
                 "Primary classifier failed for batch of %d items: %s. Falling back to %s.",
                 len(raw_descriptions),
-                e,
+                clean_error,
                 type(self._fallback).__name__,
             )
             return self._fallback.classify_batch(raw_descriptions)

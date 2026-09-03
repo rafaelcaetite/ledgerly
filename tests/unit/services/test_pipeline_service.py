@@ -120,3 +120,44 @@ def test_pipeline_service_empty_source():
     assert len(result.transactions) == 0
     mock_classifier.classify_batch.assert_not_called()
     mock_repo.save_batch.assert_not_called()
+
+
+def test_pipeline_service_classification_count_mismatch():
+    """Verify ClassificationException is raised if classifier returns truncated batch."""
+    from src.domain.exceptions import ClassificationException
+
+    mock_source = MagicMock(spec=TransactionSourcePort)
+    mock_classifier = MagicMock(spec=MerchantClassifierPort)
+    mock_repo = MagicMock(spec=TransactionRepositoryPort)
+
+    dt = datetime(2023, 10, 1, 10, 0, 0, tzinfo=timezone.utc)
+    raw1 = RawTransaction.create(
+        source_account="acc_1",
+        posted_at=dt,
+        amount=Decimal("25.00"),
+        type=TransactionType.DEBIT,
+        raw_description="PADARIA",
+    )
+    raw2 = RawTransaction.create(
+        source_account="acc_1",
+        posted_at=dt,
+        amount=Decimal("50.00"),
+        type=TransactionType.DEBIT,
+        raw_description="UBER",
+    )
+
+    mock_source.load_transactions.return_value = [raw1, raw2]
+    # Classifier returns only 1 classification instead of 2!
+    mock_classifier.classify_batch.return_value = [
+        ClassificationResult(
+            merchant=CleanMerchant(name="Padaria", category=SpendCategory.FOOD_AND_DINING, confidence=0.9),
+            category=SpendCategory.FOOD_AND_DINING,
+        )
+    ]
+
+    service = PipelineService(mock_source, mock_classifier, mock_repo)
+    with pytest.raises(ClassificationException, match="Classification result count mismatch"):
+        service.run("file.csv", "acc_1")
+
+    mock_repo.save_batch.assert_not_called()
+

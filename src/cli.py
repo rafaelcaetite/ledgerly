@@ -22,6 +22,8 @@ from src.ports.transaction_source import TransactionSourcePort
 from src.services.benchmark_service import BenchmarkReport, BenchmarkService
 from src.services.pipeline_service import PipelineResult, PipelineService
 
+DEFAULT_DATABASE_PATH = "ledgerly.db"
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -45,7 +47,6 @@ def _format_summary(result: PipelineResult, account: str, file_path: Path) -> st
     ]
 
     if result.transactions:
-        # Category breakdown
         category_counts: Counter[str] = Counter()
         category_amounts: dict[str, Decimal] = {}
         for tx in result.transactions:
@@ -101,20 +102,13 @@ def _get_classifier(classifier_type: str) -> MerchantClassifierPort:
     """Factory helper to instantiate classifier based on CLI selection."""
     if classifier_type == "heuristic":
         return HeuristicMerchantClassifier()
-    try:
-        if classifier_type == "claude":
-            return ClaudeMerchantClassifier()
-        elif classifier_type == "fallback":
-            return FallbackMerchantClassifier(
-                primary=ClaudeMerchantClassifier(),
-                fallback=HeuristicMerchantClassifier(),
-            )
-    except Exception as e:
-        sys.stderr.write(
-            f"Classifier '{classifier_type}' initialization failed ({e}). Falling back to 'heuristic'.\n"
+    elif classifier_type == "claude":
+        return ClaudeMerchantClassifier()
+    elif classifier_type == "fallback":
+        return FallbackMerchantClassifier(
+            primary=ClaudeMerchantClassifier(),
+            fallback=HeuristicMerchantClassifier(),
         )
-        return HeuristicMerchantClassifier()
-
     return HeuristicMerchantClassifier()
 
 
@@ -124,10 +118,13 @@ def handle_ingest(args: argparse.Namespace) -> int:
     if not file_path.exists():
         sys.stderr.write(f"Error: File not found: {args.file}\n")
         return 1
+    if not file_path.is_file():
+        sys.stderr.write(f"Error: Path is not a regular file: {args.file}\n")
+        return 1
 
     classifier_type = getattr(args, "classifier", "fallback")
     classifier = _get_classifier(classifier_type)
-    db_path = getattr(args, "db", "ledgerly.db")
+    db_path = getattr(args, "db", DEFAULT_DATABASE_PATH)
 
     source: TransactionSourcePort
     if file_path.suffix.lower() == ".ofx":
@@ -165,12 +162,20 @@ def handle_benchmark(args: argparse.Namespace) -> int:
         return 1
 
     classifier_type = getattr(args, "classifier", "heuristic")
-    if classifier_type != "heuristic":
-        sys.stderr.write(
-            f"Classifier '{classifier_type}' is not yet configured. Falling back to 'heuristic'.\n"
-        )
+    if classifier_type == "claude":
+        import os
 
-    classifier = HeuristicMerchantClassifier()
+        if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+            sys.stderr.write(
+                "ANTHROPIC_API_KEY not configured. Falling back to 'heuristic'.\n"
+            )
+            classifier = HeuristicMerchantClassifier()
+        else:
+            classifier = ClaudeMerchantClassifier()
+    elif classifier_type == "fallback":
+        classifier = _get_classifier("fallback")
+    else:
+        classifier = HeuristicMerchantClassifier()
     generator = SyntheticFinancialGenerator()
     service = BenchmarkService(generator=generator, classifier=classifier)
 
@@ -220,11 +225,11 @@ def _format_report(
 
 
 def _format_recurring(recurring: Sequence[RecurringExpense], db_path: str) -> str:
-    """Format recurring expenses and subscriptions report."""
+    """Format recurring expenses report adhering to ubiquitous language."""
     lines = [
         "",
         "==================================================",
-        "        RECURRING EXPENSES & SUBSCRIPTIONS        ",
+        "             RECURRING EXPENSES REPORT            ",
         "==================================================",
         f" Database:             {db_path}",
         "--------------------------------------------------",
@@ -247,8 +252,8 @@ def _format_recurring(recurring: Sequence[RecurringExpense], db_path: str) -> st
             )
         lines.extend([
             "--------------------------------------------------",
-            f" Total Subscriptions:  {len(recurring)} active",
-            f" Estimated Monthly:    R$ {total_monthly:>10.2f}",
+            f" Total Recurring Expenses:  {len(recurring)} active",
+            f" Estimated Monthly:         R$ {total_monthly:>10.2f}",
         ])
     lines.append("==================================================")
     return "\n".join(lines)
@@ -256,7 +261,7 @@ def _format_recurring(recurring: Sequence[RecurringExpense], db_path: str) -> st
 
 def handle_report(args: argparse.Namespace) -> int:
     """Handle report command."""
-    db_path = getattr(args, "db", "ledgerly.db")
+    db_path = getattr(args, "db", DEFAULT_DATABASE_PATH)
     repo = SqliteTransactionRepository(database_path=db_path)
     try:
         spending = repo.get_spending_by_category(month=args.month, year=args.year)
@@ -274,7 +279,7 @@ def handle_report(args: argparse.Namespace) -> int:
 
 def handle_recurring(args: argparse.Namespace) -> int:
     """Handle recurring command."""
-    db_path = getattr(args, "db", "ledgerly.db")
+    db_path = getattr(args, "db", DEFAULT_DATABASE_PATH)
     min_occurrences = getattr(args, "min_occurrences", 2)
     interval_tolerance_days = getattr(args, "tolerance_days", 5)
     amount_tolerance_pct = getattr(args, "tolerance_pct", 0.05)
@@ -309,7 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Ingest subcommand
     ingest_parser = subparsers.add_parser(
         "ingest",
-        help="Ingest and enrich a financial statement CSV file into SQLite",
+        help="Ingest and enrich a financial statement file (CSV, OFX) into SQLite",
     )
     ingest_parser.add_argument(
         "--file",
@@ -325,9 +330,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ingest_parser.add_argument(
         "--db",
-        default="ledgerly.db",
+        default=DEFAULT_DATABASE_PATH,
         type=str,
-        help="Path to SQLite database file (default: ledgerly.db)",
+        help=f"Path to SQLite database file (default: {DEFAULT_DATABASE_PATH})",
     )
     ingest_parser.add_argument(
         "--classifier",
@@ -379,21 +384,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report_parser.add_argument(
         "--db",
-        default="ledgerly.db",
+        default=DEFAULT_DATABASE_PATH,
         type=str,
-        help="Path to SQLite database file (default: ledgerly.db)",
+        help=f"Path to SQLite database file (default: {DEFAULT_DATABASE_PATH})",
     )
 
     # Recurring subcommand
     recurring_parser = subparsers.add_parser(
         "recurring",
-        help="Detect and display recurring expenses and monthly subscriptions",
+        help="Detect and display recurring monthly expenses",
     )
     recurring_parser.add_argument(
         "--db",
-        default="ledgerly.db",
+        default=DEFAULT_DATABASE_PATH,
         type=str,
-        help="Path to SQLite database file (default: ledgerly.db)",
+        help=f"Path to SQLite database file (default: {DEFAULT_DATABASE_PATH})",
     )
     recurring_parser.add_argument(
         "--min-occurrences",
