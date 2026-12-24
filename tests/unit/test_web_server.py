@@ -2,7 +2,6 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal
-import io
 import json
 from pathlib import Path
 import socket
@@ -246,3 +245,29 @@ def test_not_found_endpoint(running_server: str) -> None:
     with pytest.raises(HTTPError) as exc_info:
         urlopen(f"{running_server}/api/unknown_route")
     assert exc_info.value.code == 404
+
+
+def test_multipart_ofx_upload_and_skip(running_server: str) -> None:
+    ofx = Path("tests/fixtures/sample_statement.ofx").read_bytes()
+    body = (
+        b'--XX\r\nContent-Disposition: form-data; name="account"\r\n\r\nitau\r\n'
+        b'--XX\r\nContent-Disposition: form-data; name="file"; filename="s.ofx"\r\n\r\n' + ofx + b"\r\n--XX--\r\n"
+    )
+    request = Request(
+        f"{running_server}/api/ingest",
+        data=body,
+        headers={"Content-Type": 'multipart/form-data; boundary="XX"'},
+    )
+    with urlopen(request) as res:
+        assert json.load(res)["total_persisted"] == 10
+
+    with urlopen(f"{running_server}/api/accounts") as res:
+        assert "itau" in [a["id"] for a in json.load(res)["accounts"]]
+
+    with urlopen(f"{running_server}/api/transactions") as res:
+        tx = json.load(res)["transactions"][0]
+    assert _status(f"{running_server}/api/learning/skip", json.dumps({"transaction_id": tx["id"]}).encode()) == 200
+    with urlopen(f"{running_server}/api/transactions?category=UNCATEGORIZED") as res:
+        assert tx["id"] in [t["id"] for t in json.load(res)["transactions"]]
+    with urlopen(f"{running_server}/api/learning/pending") as res:
+        assert json.load(res)["total"] >= 1
