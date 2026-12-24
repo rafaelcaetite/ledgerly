@@ -3,7 +3,7 @@
 Strictly pure domain model with zero external I/O or framework dependencies.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -116,6 +116,11 @@ class RawTransaction:
             type=type,
             raw_description=raw_description.strip(),
         )
+
+    def with_occurrence(self, index: int) -> "RawTransaction":
+        """Return a copy whose ID identifies the index-th repeat of an identical statement line."""
+        repeat_id = hashlib.sha256(f"{self.id}#{index}".encode("utf-8")).hexdigest()
+        return replace(self, id=repeat_id)
 
 
 @dataclass(frozen=True)

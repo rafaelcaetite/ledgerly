@@ -1,11 +1,18 @@
 """Pipeline orchestration service executing the end-to-end transaction pipeline."""
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence, TextIO, Union
 
-from src.domain.entities import EnrichedTransaction
+from src.domain.entities import (
+    ClassificationResult,
+    CleanMerchant,
+    EnrichedTransaction,
+    RawTransaction,
+)
+from src.domain.exceptions import ClassificationException
 from src.ports.merchant_classifier import MerchantClassifierPort
 from src.ports.transaction_repo import TransactionRepositoryPort
 from src.ports.transaction_source import TransactionSourcePort
@@ -19,6 +26,17 @@ class PipelineResult:
     total_persisted: int
     total_duplicates: int
     transactions: Sequence[EnrichedTransaction]
+
+
+def _number_repeats(transactions: Sequence[RawTransaction]) -> list[RawTransaction]:
+    """Give identical lines of one statement distinct IDs that stay stable on re-import."""
+    seen: Counter[str] = Counter()
+    numbered = []
+    for tx in transactions:
+        repeat = seen[tx.id]
+        seen[tx.id] += 1
+        numbered.append(tx.with_occurrence(repeat) if repeat else tx)
+    return numbered
 
 
 class PipelineService:
@@ -48,7 +66,9 @@ class PipelineService:
         Returns:
             PipelineResult containing summary counts and enriched transaction objects.
         """
-        raw_transactions = self.source.load_transactions(source, source_account)
+        raw_transactions = _number_repeats(
+            self.source.load_transactions(source, source_account)
+        )
         if not raw_transactions:
             return PipelineResult(
                 total_read=0,
@@ -57,7 +77,6 @@ class PipelineService:
                 transactions=[],
             )
 
-        from src.domain.entities import CleanMerchant, ClassificationResult
 
         classifications: list[ClassificationResult] = [None] * len(raw_transactions)  # type: ignore
         unmatched_indices: list[int] = []
@@ -85,7 +104,6 @@ class PipelineService:
         if unmatched_descriptions:
             unmatched_results = self.classifier.classify_batch(unmatched_descriptions)
             if len(unmatched_results) != len(unmatched_descriptions):
-                from src.domain.exceptions import ClassificationException
 
                 raise ClassificationException(
                     f"Classification result count mismatch: expected {len(unmatched_descriptions)} items, "

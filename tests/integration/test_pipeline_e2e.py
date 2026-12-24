@@ -67,3 +67,25 @@ def test_e2e_pipeline_with_corrupted_csv(tmp_path):
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM transactions")
         assert cursor.fetchone()[0] == 3
+
+
+def test_identical_lines_are_kept_and_reimport_is_idempotent(tmp_path):
+    """Two equal bus fares on the same day are two expenses, not one."""
+    csv_file = tmp_path / "bus.csv"
+    csv_file.write_text(
+        "date,description,amount\n"
+        "2024-01-02,ONIBUS,5.00\n"
+        "2024-01-02,ONIBUS,5.00\n"
+        "2024-01-03,ONIBUS,5.00\n"
+    )
+    pipeline = PipelineService(
+        source=CsvTransactionSource(),
+        classifier=HeuristicMerchantClassifier(),
+        repository=SqliteTransactionRepository(tmp_path / "test.db"),
+    )
+
+    first = pipeline.run(csv_file, "checking")
+    second = pipeline.run(csv_file, "checking")
+
+    assert (first.total_persisted, first.total_duplicates) == (3, 0)
+    assert (second.total_persisted, second.total_duplicates) == (0, 3)
