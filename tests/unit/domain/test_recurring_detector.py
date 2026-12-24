@@ -2,7 +2,6 @@
 
 from datetime import date
 from decimal import Decimal
-import pytest
 
 from src.domain.entities import SpendCategory
 from src.domain.services.recurring_detector import ExpenseCandidate, RecurringExpenseDetector

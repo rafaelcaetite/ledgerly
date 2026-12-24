@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 import time
-from typing import List, Sequence
+from typing import Sequence
 import pytest
 
 from src.adapters.classification.heuristic_classifier import HeuristicMerchantClassifier

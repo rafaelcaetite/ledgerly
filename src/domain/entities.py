@@ -97,7 +97,7 @@ class RawTransaction:
         else:
             utc_posted_at = posted_at.astimezone(timezone.utc)
 
-        # Build canonical representation per ADR-0001 & Ticket 01:
+        # Build canonical representation per ADR-0001:
         # source_account, ISO-8601 UTC timestamp, 2-decimal quantized amount, normalized uppercase type and description.
         source_account_clean = source_account.strip()
         timestamp_str = utc_posted_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")

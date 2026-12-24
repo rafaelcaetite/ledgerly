@@ -1,6 +1,6 @@
 """Unit tests for synthetic financial transaction generator adapter."""
 
-from datetime import datetime, timezone
+from datetime import timezone
 from decimal import Decimal
 import time
 import pytest

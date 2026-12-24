@@ -2,7 +2,6 @@
 
 import io
 import json
-import os
 import socket
 import urllib.error
 import urllib.request
@@ -11,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.adapters.classification.claude_classifier import ClaudeMerchantClassifier
-from src.domain.entities import CleanMerchant, ClassificationResult, SpendCategory
+from src.domain.entities import ClassificationResult, SpendCategory
 from src.domain.exceptions import ClassificationException
 from src.ports.merchant_classifier import MerchantClassifierPort
 

@@ -2,7 +2,6 @@
 
 from decimal import Decimal
 import io
-from pathlib import Path
 import pytest
 
 from src.adapters.ingestion.common import read_source_text

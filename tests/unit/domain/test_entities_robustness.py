@@ -6,7 +6,6 @@ import pytest
 
 from src.adapters.classification.claude_classifier import ClaudeMerchantClassifier, _sanitize_message
 from src.domain.entities import (
-    CleanMerchant,
     RawTransaction,
     RecurringExpense,
     SpendCategory,

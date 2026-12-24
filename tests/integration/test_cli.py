@@ -1,7 +1,6 @@
 import subprocess
 import sys
 from pathlib import Path
-import pytest
 
 
 def test_cli_ingest_success(tmp_path):

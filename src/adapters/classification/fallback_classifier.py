@@ -20,7 +20,7 @@ def _mask_secret(text: object) -> str:
 class FallbackMerchantClassifier(MerchantClassifierPort):
     """Composite / Decorator classifier providing resilient fallback between classifier ports.
 
-    Adheres strictly to ADR-0003 and RNF-01: does not depend directly on concrete adapters,
+    Adheres strictly to ADR-0003: does not depend directly on concrete adapters,
     relying solely on dependency injection of MerchantClassifierPort instances.
     """
 

@@ -1,6 +1,4 @@
-from decimal import Decimal
 from pathlib import Path
-import pytest
 
 from src.adapters.classification.heuristic_classifier import HeuristicMerchantClassifier
 from src.adapters.ingestion.csv_source import CsvTransactionSource

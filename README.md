@@ -1,125 +1,78 @@
 # Ledgerly
 
-[![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
-[![Architecture](https://img.shields.io/badge/architecture-Hexagonal%20%2F%20Ports%20%26%20Adapters-green.svg)](#architecture)
-[![Coverage](https://img.shields.io/badge/coverage-93%25-brightgreen.svg)](#testing)
-[![Tests](https://img.shields.io/badge/tests-182%20passed-success.svg)](#testing)
+Imports bank statements (CSV and OFX), assigns a merchant and a category to each transaction, stores everything in SQLite and reports monthly spending and recurring bills.
 
-**Ledgerly** is an open, production-grade financial transaction intelligence and analytics engine. It ingests messy bank statements (CSV and OFX), semantically enriches transactions using Claude LLM with resilient local heuristic fallback, synthesizes realistic noisy datasets for AI benchmarking, and delivers high-performance SQL financial analytics with automatic recurring expense detection.
+I built it because Brazilian bank statements are hard to read: each bank exports a different layout, and descriptions arrive as `PAG*PADARIA ESTRELA -102` or `UBR* TRIP`.
 
----
+The runtime uses only the Python 3.12 standard library.
 
-## Key Features
-
-- **Multi-Format Bank Statement Ingestion (CSV & OFX):** Resilient parsing of heterogeneous bank formats (Nubank, Itaú, Bradesco, Inter, Santander) with automatic delimiter detection, Brazilian and ISO date formats, currency signs, and graceful corruption recovery.
-- **Deterministic Idempotency (ADR-0001):** SHA-256 canonical hashing across normalized transaction fields guarantees 0 duplicates upon repeated statement imports.
-- **Claude LLM & Resilient Fallback (ADR-0002 & ADR-0003):** Semantic classification via Anthropic Messages API using structured JSON outputs, completely decoupled from local heuristic rules via the Composite pattern.
-- **Monetary Precision & Relational Storage (ADR-0004):** Exact arithmetic using `decimal.Decimal`, avoiding IEEE-754 floating-point inaccuracies, with millisecond-speed SQLite analytics (< 15ms).
-- **Synthetic Data Generator & AI Benchmark:** Realistic consumer spending synthesis with log-normal value distributions, simulated acquirer noise (`PAG*`, `SQ *`, `MP*`, `IFOOD*`), typos, and multi-class accuracy/precision/recall evaluation.
-- **Recurring Expense & Subscription Detection:** Time-series clustering algorithms detecting ~30-day recurring bills (e.g., Netflix, electricity, rent) with configurable variance tolerances.
-
----
-
-## Architecture
-
-Ledgerly strictly adheres to **Hexagonal Architecture (Ports & Adapters)** and **Domain-Driven Design (DDD)** principles:
-
-```
-src/
-├── domain/                      # Pure business logic (zero I/O dependencies)
-│   ├── entities.py              # RawTransaction, EnrichedTransaction, CleanMerchant, etc.
-│   └── exceptions.py            # Typed domain error hierarchy
-├── ports/                       # Strict protocol contracts (@runtime_checkable)
-│   ├── transaction_source.py    # Ingestion interface
-│   ├── merchant_classifier.py   # Semantic classification interface
-│   ├── synthetic_generator.py   # Benchmark synthesis interface
-│   └── transaction_repo.py      # Relational storage & analytics interface
-├── adapters/                    # Concrete swappable I/O implementations
-│   ├── ingestion/               # csv_source.py, ofx_source.py
-│   ├── classification/          # claude_classifier.py, heuristic_classifier.py, fallback_classifier.py
-│   ├── synthesis/               # synthetic_financial_generator.py
-│   └── persistence/             # sqlite_repository.py
-├── services/                    # Application use cases
-│   ├── pipeline_service.py      # Ingestion -> Classification -> Persistence orchestrator
-│   └── benchmark_service.py     # AI accuracy & latency evaluation orchestrator
-└── cli.py                       # Unified command-line interface
-```
-
----
-
-## Architectural Decision Records (ADRs)
-
-| ADR | Title | Decision Summary |
-| :--- | :--- | :--- |
-| **[ADR-0001](docs/adr/0001-immutable-transactions-and-deterministic-hashing.md)** | Deterministic Hashing for Idempotency | SHA-256 hash computed from canonical normalized fields for immutable deduplication. |
-| **[ADR-0002](docs/adr/0002-resilient-classification-with-heuristic-fallback.md)** | Resilient Classification & Offline Fallback | Transparent degradation to local regex heuristics when API keys are absent or offline. |
-| **[ADR-0003](docs/adr/0003-composite-fallback-classifier-pattern.md)** | Composite Fallback Pattern | Prevents inter-adapter coupling by orchestrating primary and fallback classifiers via Composite. |
-| **[ADR-0004](docs/adr/0004-monetary-precision-and-sqlite-serialization.md)** | Monetary Precision via Decimal | Exact 2-decimal quantized text storage in SQLite and UTC ISO-8601 timestamps. |
-
----
-
-## Installation
-
-Requires Python 3.12+.
+## Running
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-username/ledgerly.git
+git clone https://github.com/rafaelcaetite/ledgerly.git
 cd ledgerly
-
-# Create and activate virtual environment
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
-# Install testing dependencies
-pip install pytest pytest-cov
+python3.12 -m venv .venv
+source .venv/bin/activate
 ```
 
----
+The repository includes two sample statements:
 
-## CLI Usage
-
-Ledgerly provides an executable CLI:
-
-### 1. Ingest Bank Statements (CSV or OFX)
 ```bash
-# Ingest CSV statement (uses resilient fallback by default)
-python -m src.cli ingest --file tests/fixtures/sample_nubank.csv --account nubank_checking
-
-# Ingest OFX banking statement
-python -m src.cli ingest --file tests/fixtures/sample_statement.ofx --account itau_checking
-
-# Ingest using Claude LLM (requires ANTHROPIC_API_KEY)
-python -m src.cli ingest --file tests/fixtures/sample_nubank.csv --account nubank_checking --classifier claude
-```
-
-### 2. View Monthly Spending Analytics Report
-```bash
+python -m src.cli ingest --file tests/fixtures/sample_nubank.csv --account nubank --classifier heuristic
+python -m src.cli ingest --file tests/fixtures/sample_statement.ofx --account itau --classifier heuristic
 python -m src.cli report --month 10 --year 2023
+python -m src.cli recurring --min-occurrences 2
 ```
 
-### 3. Detect Recurring Expenses & Subscriptions
+Each file has 10 transactions, and the October 2023 report adds up to R$ 3,371.45. Importing the same file again stores nothing new. Data goes to `ledgerly.db`; use `--db` to choose another file.
+
+`python -m src.cli serve` starts a JSON API on `http://localhost:8000`. `GET /` lists the endpoints.
+
+### Classifying with Claude
+
+`--classifier` accepts three values:
+
+- `heuristic`: local regex rules, no network access.
+- `claude`: sends the descriptions to the Anthropic API in batches of 50. Needs `ANTHROPIC_API_KEY`.
+- `fallback` (default): tries Claude and uses the rules if there is no key or the call fails.
+
+With `claude` or `fallback` and a key set, the text of each transaction leaves your machine.
+
+## Tests
+
 ```bash
-python -m src.cli recurring --min-occurrences 2 --tolerance-days 5 --tolerance-pct 0.05
+pip install -r requirements-dev.txt
+pytest --cov=src
+ruff check .
+mypy src
 ```
 
-### 4. Run AI Benchmark on Synthetic Transactions
-```bash
-python -m src.cli benchmark --count 200 --noise 0.20 --classifier heuristic
+234 tests pass with 90% line coverage. Calls to the Anthropic API are mocked.
+
+`python -m src.cli benchmark --count 2000` generates labelled transactions with noise and measures the classifier. The rules get 95.0% of the categories right with the default seed. The generator uses merchants the rules already know, so this measures resistance to noise and not accuracy on a real statement.
+
+## Design
+
+```
+src/domain/      entities, validation and recurring expense detection
+src/ports/       interfaces for source, classifier, generator and repository
+src/adapters/    CSV, OFX, Claude, regex rules, SQLite, synthetic data
+src/services/    import pipeline and benchmark
+src/cli.py       command line
+src/web_server.py  JSON API
 ```
 
----
+- Transaction IDs are a SHA-256 of account, date, amount, type and description, because CSV exports have no ID. Identical lines in one file are numbered, so two equal bus fares on the same day are both kept.
+- Amounts are `Decimal` in Python and text with two decimals in SQLite, so sums do not go through floating point.
+- The fallback is a classifier that wraps two others. Neither the Claude adapter nor the rules know about each other.
+- The API has no login. It listens only on localhost and refuses browser requests from other sites.
 
-## Testing
+The reasoning is in [docs/adr](docs/adr) (in Portuguese).
 
-The codebase was engineered following strict Test-Driven Development (TDD) across unit, integration, and end-to-end tests:
+## Limitations
 
-```bash
-# Run the complete test suite with coverage
-pytest -v --cov=src --cov-report=term-missing
-```
-
-### Verification Results
-- **182 passed in 5.7s**
-- **Test Coverage:** **93%** across all modules
-- Zero external network dependencies required during testing (100% CI/CD friendly).
+- In a CSV without a type column, a positive amount counts as spending unless the description has a word such as `SALARIO` or `PIX RECEBIDO`. That fits card bills; in account statements an unusual credit can be read as a debit.
+- If two partial statements each contain one of two identical lines, the second is treated as a duplicate.
+- Recurring detection only looks for intervals close to 30 days.
+- Learned merchant rules can only be created through the API.
+- The Claude path was tested with mocked responses after the last model change, not against the live API.
