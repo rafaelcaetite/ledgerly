@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from decimal import Decimal
 import logging
+import os
 from pathlib import Path
 import sys
 from typing import List, Optional, Sequence
@@ -162,21 +163,12 @@ def handle_benchmark(args: argparse.Namespace) -> int:
         return 1
 
     classifier_type = getattr(args, "classifier", "heuristic")
-    if classifier_type == "claude":
-        import os
+    if classifier_type == "claude" and not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        sys.stderr.write("ANTHROPIC_API_KEY not configured. Falling back to 'heuristic'.\n")
+        classifier_type = "heuristic"
+    classifier = _get_classifier(classifier_type)
 
-        if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
-            sys.stderr.write(
-                "ANTHROPIC_API_KEY not configured. Falling back to 'heuristic'.\n"
-            )
-            classifier = HeuristicMerchantClassifier()
-        else:
-            classifier = ClaudeMerchantClassifier()
-    elif classifier_type == "fallback":
-        classifier = _get_classifier("fallback")
-    else:
-        classifier = HeuristicMerchantClassifier()
-    generator = SyntheticFinancialGenerator()
+    generator = SyntheticFinancialGenerator(seed=args.seed)
     service = BenchmarkService(generator=generator, classifier=classifier)
 
     try:
@@ -304,7 +296,7 @@ def handle_recurring(args: argparse.Namespace) -> int:
 
 
 def handle_serve(args: argparse.Namespace) -> int:
-    """Handle serve command to launch mobile frontend server."""
+    """Handle serve command: start the local JSON API."""
     from src.web_server import run_server
 
     port = getattr(args, "port", 8000)
@@ -317,7 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Construct command-line argument parser."""
     parser = argparse.ArgumentParser(
         prog="ledgerly",
-        description="Ledgerly - Financial Transaction Intelligence & Analytics Engine",
+        description="Import bank statements, categorize transactions and report spending",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -367,6 +359,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.2,
         type=float,
         help="Probability of noise injection (0.0 to 1.0, default: 0.2)",
+    )
+    benchmark_parser.add_argument(
+        "--seed",
+        default=42,
+        type=int,
+        help="Random seed, so the same command gives the same accuracy (default: 42)",
     )
     benchmark_parser.add_argument(
         "--classifier",
@@ -432,7 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Serve subcommand (Mobile Frontend)
     serve_parser = subparsers.add_parser(
         "serve",
-        help="Launch local web server with mobile glassmorphism UI",
+        help="Start the JSON API on localhost",
     )
     serve_parser.add_argument(
         "--port",
