@@ -6,6 +6,7 @@ from src.adapters.persistence.sqlite_repository import SqliteTransactionReposito
 from src.domain.entities import (
     CleanMerchant,
     EnrichedTransaction,
+    MerchantMemoryRule,
     RawTransaction,
     SpendCategory,
     TransactionType,
@@ -135,3 +136,31 @@ def test_sqlite_error_raises_repository_exception(repo, sample_transaction):
     with pytest.raises(RepositoryException):
         repo.get_by_id("some_id")
 
+
+
+def _rule(pattern: str) -> MerchantMemoryRule:
+    return MerchantMemoryRule(
+        id=f"rule_{pattern}",
+        pattern=pattern,
+        canonical_merchant="Padaria São João",
+        category=SpendCategory.FOOD_AND_DINING,
+        user_label="padaria",
+        created_at=datetime(2024, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+def test_memory_rule_round_trip_and_match(repo):
+    repo.save_memory_rule(_rule("PADARIA SÃO"))
+
+    assert repo.get_memory_rules()[0].canonical_merchant == "Padaria São João"
+    match = repo.find_memory_match("pix enviado padaria são joão")
+    assert match is not None
+    assert match.match_count == 1
+    assert repo.find_memory_match("POSTO SHELL") is None
+
+
+def test_memory_rule_does_not_treat_percent_as_wildcard(repo):
+    repo.save_memory_rule(_rule("100% FIT"))
+
+    assert repo.find_memory_match("1000 COISAS FIT") is None
+    assert repo.find_memory_match("ACADEMIA 100% FIT") is not None

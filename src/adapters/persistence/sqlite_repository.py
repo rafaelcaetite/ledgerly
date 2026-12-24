@@ -73,6 +73,11 @@ INSERT OR IGNORE INTO transactions (
 """
 
 
+def _upper(text: Optional[str]) -> Optional[str]:
+    """Replace SQLite's ASCII-only UPPER so accented descriptions match learned patterns."""
+    return text.upper() if text is not None else None
+
+
 def _to_iso_utc(dt: datetime) -> str:
     """Format datetime as strict UTC ISO-8601 string per ADR-0004."""
     if dt.tzinfo is None:
@@ -121,6 +126,7 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
         if self._is_memory:
             self._memory_conn = sqlite3.connect(":memory:")
             self._memory_conn.row_factory = sqlite3.Row
+            self._memory_conn.create_function("UPPER", 1, _upper)
 
         self._init_schema()
 
@@ -136,6 +142,7 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
         else:
             conn = sqlite3.connect(self.db_path, timeout=30.0)
             conn.row_factory = sqlite3.Row
+            conn.create_function("UPPER", 1, _upper)
             try:
                 yield conn
             except Exception:
@@ -429,7 +436,7 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
                                 canonical_merchant=row["canonical_merchant"],
                                 category=SpendCategory(row["category"]),
                                 user_label=row["user_label"],
-                                created_at=_from_iso_utc(row["created_at"]),
+                                created_at=_parse_iso_utc(row["created_at"]),
                                 match_count=int(row["match_count"]),
                             )
                         )
@@ -450,7 +457,7 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
                         """
                         SELECT id, pattern, canonical_merchant, category, user_label, created_at, match_count
                         FROM merchant_memory
-                        WHERE ? LIKE '%' || pattern || '%'
+                        WHERE INSTR(?, pattern) > 0
                         ORDER BY LENGTH(pattern) DESC
                         LIMIT 1
                         """,
@@ -469,7 +476,7 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
                             canonical_merchant=row["canonical_merchant"],
                             category=SpendCategory(row["category"]),
                             user_label=row["user_label"],
-                            created_at=_from_iso_utc(row["created_at"]),
+                            created_at=_parse_iso_utc(row["created_at"]),
                             match_count=int(row["match_count"]) + 1,
                         )
                     return None

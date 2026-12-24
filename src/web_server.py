@@ -380,7 +380,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                             cursor.execute(
                                 """
                                 SELECT posted_at, amount FROM transactions
-                                WHERE UPPER(raw_description) LIKE '%' || ? || '%'
+                                WHERE INSTR(UPPER(raw_description), ?) > 0
                                 ORDER BY posted_at DESC
                                 LIMIT 5
                                 """,
@@ -492,7 +492,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                             """
                             UPDATE transactions
                             SET merchant_name = ?, category = ?, merchant_confidence = 1.0
-                            WHERE UPPER(raw_description) LIKE '%' || ? || '%'
+                            WHERE INSTR(UPPER(raw_description), ?) > 0
                             """,
                             (rule.canonical_merchant, rule.category.value, pattern),
                         )
