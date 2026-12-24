@@ -17,7 +17,7 @@ from src.ports.merchant_classifier import MerchantClassifierPort
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MODEL = "claude-3-5-sonnet-20241022"
+_DEFAULT_MODEL = "claude-sonnet-5-6"
 _API_URL = "https://api.anthropic.com/v1/messages"
 _ANTHROPIC_VERSION = "2023-06-01"
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB limit
@@ -183,8 +183,8 @@ class ClaudeMerchantClassifier(MerchantClassifierPort):
 
         payload = {
             "model": self._model,
-            "max_tokens": 4096,
-            "temperature": 0.0,
+            "max_tokens": 16000,
+            "output_config": {"effort": "low"},
             "system": _SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": prompt}],
         }
