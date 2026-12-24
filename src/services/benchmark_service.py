@@ -3,7 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass
 import time
-from typing import Dict, Sequence
+from typing import Dict
 
 from src.domain.entities import SpendCategory
 from src.ports.merchant_classifier import MerchantClassifierPort

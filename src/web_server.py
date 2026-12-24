@@ -1,7 +1,7 @@
-"""Lightweight HTTP API & Web Server serving the Ledgerly Mobile Glassmorphism Frontend.
+"""JSON API over the ledger, built on the standard library http.server.
 
-Zero external dependencies; utilizes Python standard library http.server and connects
-directly to the clean architecture domain services, repository, and pipelines.
+It has no authentication, so it only listens on localhost and only answers
+browser requests coming from pages served by localhost.
 """
 
 from decimal import Decimal
@@ -11,10 +11,9 @@ import io
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -27,17 +26,43 @@ from src.adapters.ingestion.ofx_source import OfxTransactionSource
 from src.adapters.persistence.sqlite_repository import SqliteTransactionRepository
 from src.adapters.synthesis.synthetic_financial_generator import SyntheticFinancialGenerator
 from src.domain.entities import (
-    CleanMerchant,
-    EnrichedTransaction,
     MerchantMemoryRule,
     SpendCategory,
-    TransactionType,
 )
 from src.ports.merchant_classifier import MerchantClassifierPort
 from src.services.benchmark_service import BenchmarkService
 from src.services.pipeline_service import PipelineService
 
 logger = logging.getLogger("ledgerly.web")
+
+_MAX_BODY_BYTES = 10 * 1024 * 1024
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+class BadRequest(ValueError):
+    """Client sent input the API cannot use."""
+
+
+def _int_param(query: Dict[str, Any], name: str, default: int, low: int, high: int) -> int:
+    raw = query.get(name, [str(default)])[0]
+    try:
+        value = int(raw)
+    except ValueError:
+        raise BadRequest(f"{name} must be an integer") from None
+    if not low <= value <= high:
+        raise BadRequest(f"{name} must be between {low} and {high}")
+    return value
+
+
+def _text_field(data: Dict[str, Any], name: str, default: str = "") -> str:
+    value = data.get(name, default)
+    if not isinstance(value, str):
+        raise BadRequest(f"{name} must be a string")
+    return value.strip()
+
+
+def _format_brl(value: Decimal) -> str:
+    return f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 def create_handler(db_path: str = "ledgerly.db") -> type:
@@ -48,27 +73,70 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
             # Suppress noisy standard request logging in test/dev
             pass
 
+        def _has_foreign_origin(self) -> bool:
+            origin = self.headers.get("Origin")
+            return origin is not None and urllib.parse.urlparse(origin).hostname not in _LOCAL_HOSTS
+
+        def _send_cors_headers(self) -> None:
+            origin = self.headers.get("Origin")
+            if origin and not self._has_foreign_origin():
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def _dispatch(self, route: Callable[[], None]) -> None:
+            """Run a route, turning invalid input into a 400 instead of a dropped connection."""
+            if self._has_foreign_origin():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Origin not allowed"})
+                return
+            try:
+                route()
+            except BadRequest as e:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+
+        def _read_body(self) -> bytes:
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                raise BadRequest("Invalid Content-Length") from None
+            if not 0 <= length <= _MAX_BODY_BYTES:
+                raise BadRequest(f"Body must have at most {_MAX_BODY_BYTES} bytes")
+            return self.rfile.read(length)
+
+        def _read_json(self) -> Dict[str, Any]:
+            body = self._read_body()
+            try:
+                data = json.loads(body)
+            except ValueError:
+                raise BadRequest("Body must be valid JSON") from None
+            if not isinstance(data, dict):
+                raise BadRequest("Body must be a JSON object")
+            return data
+
         def _send_json(self, status: int, data: Any) -> None:
             """Send serialized JSON response with CORS headers."""
             payload = json.dumps(data, default=str).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(payload)
 
         def do_OPTIONS(self) -> None:
             """Handle CORS pre-flight requests."""
             self.send_response(HTTPStatus.NO_CONTENT)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self._send_cors_headers()
             self.end_headers()
 
         def do_GET(self) -> None:
+            self._dispatch(self._route_get)
+
+        def do_POST(self) -> None:
+            self._dispatch(self._route_post)
+
+        def _route_get(self) -> None:
             """Handle GET requests for API status and REST endpoints."""
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -82,6 +150,12 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                         "/api/overview",
                         "/api/analytics",
                         "/api/recurring",
+                        "/api/accounts",
+                        "/api/transactions",
+                        "/api/learning/pending",
+                        "/api/learning/memories",
+                        "/api/learning/teach",
+                        "/api/learning/skip",
                         "/api/ingest",
                         "/api/benchmark",
                     ],
@@ -103,7 +177,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
-        def do_POST(self) -> None:
+        def _route_post(self) -> None:
             """Handle POST requests for statement ingestion and AI active learning."""
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -120,23 +194,26 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
 
         def _handle_get_overview(self) -> None:
-            """Retrieve wallet balance, consolidated monthly spend, and recent transactions."""
+            """Return totals, spending in the latest month with data, and recent transactions."""
             repo = SqliteTransactionRepository(database_path=db_path)
             total_credits = Decimal("0.00")
             total_debits = Decimal("0.00")
+            debits_by_month: Dict[str, Decimal] = {}
             recent_txs = []
 
             try:
                 with repo.get_connection() as conn:
                     cursor = conn.cursor()
                     try:
-                        cursor.execute("SELECT type, amount FROM transactions")
+                        cursor.execute("SELECT type, amount, posted_at FROM transactions")
                         for row in cursor.fetchall():
                             amt = Decimal(row["amount"])
                             if row["type"] == "CREDIT":
                                 total_credits += amt
                             else:
                                 total_debits += amt
+                                month = row["posted_at"][:7]
+                                debits_by_month[month] = debits_by_month.get(month, Decimal("0.00")) + amt
 
                         cursor.execute(
                             """
@@ -161,26 +238,30 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                     finally:
                         cursor.close()
 
-                spent_val = total_debits if total_debits > Decimal("0.00") else Decimal("3842.15")
-                spent_short = f"{spent_val / Decimal('1000'):.1f}k"
+                balance = total_credits - total_debits
+                latest_month = max(debits_by_month, default=None)
+                monthly_spent = debits_by_month[latest_month] if latest_month else Decimal("0.00")
 
                 self._send_json(HTTPStatus.OK, {
-                    "monthly_spent": f"{spent_val:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
-                    "monthly_spent_short": spent_short,
-                    "total_spent": str(spent_val),
-                    "balance": f"{spent_val:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
-                    "balance_short": spent_short,
+                    "month": latest_month,
+                    "monthly_spent": _format_brl(monthly_spent),
+                    "monthly_spent_short": f"{monthly_spent / 1000:.1f}k",
+                    "total_spent": str(total_debits),
+                    "balance": _format_brl(balance),
+                    "balance_short": f"{balance / 1000:.1f}k",
                     "total_debits": str(total_debits),
                     "total_credits": str(total_credits),
                     "transactions": recent_txs,
                 })
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_get_analytics(self, query: Dict[str, Any]) -> None:
             """Retrieve monthly spending aggregated by SpendCategory."""
-            month = int(query.get("month", ["10"])[0])
-            year = int(query.get("year", ["2023"])[0])
+            today = datetime.now(timezone.utc)
+            month = _int_param(query, "month", today.month, 1, 12)
+            year = _int_param(query, "year", today.year, 1900, 9998)
 
             repo = SqliteTransactionRepository(database_path=db_path)
             try:
@@ -199,10 +280,11 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 self._send_json(HTTPStatus.OK, {
                     "month": month,
                     "year": year,
-                    "total": f"{total:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+                    "total": _format_brl(total),
                     "breakdown": breakdown,
                 })
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_get_recurring(self) -> None:
@@ -225,10 +307,11 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 ]
 
                 self._send_json(HTTPStatus.OK, {
-                    "total_monthly": f"{total_monthly:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+                    "total_monthly": _format_brl(total_monthly),
                     "items": items,
                 })
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_get_accounts(self) -> None:
@@ -273,7 +356,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 result = []
                 for acc in accounts_map.values():
                     bal = acc["balance"]
-                    bal_str = f"{bal:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+                    bal_str = _format_brl(bal)
                     result.append({
                         "id": acc["id"],
                         "name": acc["name"],
@@ -285,12 +368,13 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
 
                 self._send_json(HTTPStatus.OK, {"accounts": result})
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_get_transactions(self, query: Dict[str, Any]) -> None:
             """Retrieve full transaction list with search and filters."""
             repo = SqliteTransactionRepository(database_path=db_path)
-            limit = int(query.get("limit", [100])[0])
+            limit = _int_param(query, "limit", 100, 1, 1000)
             search = query.get("search", [""])[0].strip().lower()
             category_filter = query.get("category", [""])[0].strip()
             type_filter = query.get("type", [""])[0].strip().upper()
@@ -337,6 +421,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                     finally:
                         cursor.close()
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_get_learning_pending(self) -> None:
@@ -397,7 +482,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                                 avg_amt = sum(amounts) / len(amounts)
                                 if all(abs(a - avg_amt) / max(avg_amt, 1) < 0.20 for a in amounts):
                                     is_recurring = True
-                                    pattern_reason = f"Valor similar (~R$ {avg_amt:.2f}) recorrente todo mês"
+                                    pattern_reason = f"Valor similar (~R$ {avg_amt:.2f}) em {len(amounts)} lançamentos"
                                     if avg_amt >= 800:
                                         suggested_label = "Aluguel / Moradia"
                                         suggested_cat = "HOUSING"
@@ -426,6 +511,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                     finally:
                         cursor.close()
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_get_learning_memories(self) -> None:
@@ -447,30 +533,26 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 ]
                 self._send_json(HTTPStatus.OK, {"memories": result, "total": len(result)})
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_post_learning_teach(self) -> None:
             """Learn a new pattern and reclassify matching transactions."""
-            content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length).decode("utf-8")
-            data = json.loads(raw_body)
+            data = self._read_json()
 
-            transaction_id = data.get("transaction_id", "")
-            pattern = data.get("pattern", "").strip().upper()
-            canonical_merchant = data.get("canonical_merchant", "").strip()
-            category_str = data.get("category", "SERVICES").strip()
-            user_label = data.get("user_label", canonical_merchant).strip()
+            pattern = _text_field(data, "pattern").upper()
+            canonical_merchant = _text_field(data, "canonical_merchant")
+            category_str = _text_field(data, "category", "SERVICES")
+            user_label = _text_field(data, "user_label", canonical_merchant)
 
             if not pattern:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "pattern is required"})
-                return
-
-            repo = SqliteTransactionRepository(database_path=db_path)
+                raise BadRequest("pattern is required")
             try:
                 spend_cat = SpendCategory(category_str)
             except ValueError:
-                spend_cat = SpendCategory.SERVICES
+                raise BadRequest(f"Unknown category: {category_str}") from None
 
+            repo = SqliteTransactionRepository(database_path=db_path)
             rule_id = f"rule_{uuid.uuid4().hex[:8]}"
             rule = MerchantMemoryRule(
                 id=rule_id,
@@ -513,15 +595,16 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                     }
                 })
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_post_learning_skip(self) -> None:
             """Mark transaction as 'UNCATEGORIZED' (Sem grupo) when user chooses 'Não lembro'."""
-            content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length).decode("utf-8")
-            data = json.loads(raw_body)
-            transaction_id = data.get("transaction_id", "")
-            raw_desc = data.get("raw_description", "")
+            data = self._read_json()
+            transaction_id = _text_field(data, "transaction_id")
+            raw_desc = _text_field(data, "raw_description")
+            if not transaction_id and not raw_desc:
+                raise BadRequest("transaction_id or raw_description is required")
 
             repo = SqliteTransactionRepository(database_path=db_path)
             try:
@@ -551,12 +634,12 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                     finally:
                         cursor.close()
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
         def _handle_post_ingest(self) -> None:
             """Process uploaded statement file (CSV or OFX)."""
-            content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length)
+            raw_body = self._read_body()
 
             # Simple multipart/form-data parser for single file upload
             content_type = self.headers.get("Content-Type", "")
@@ -565,7 +648,10 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
             account = "default_account"
 
             if "multipart/form-data" in content_type:
-                boundary = content_type.split("boundary=")[1].strip()
+                _, _, boundary = content_type.partition("boundary=")
+                boundary = boundary.split(";")[0].strip().strip('"')
+                if not boundary:
+                    raise BadRequest("multipart body without boundary")
                 parts = raw_body.split(b"--" + boundary.encode())
                 for part in parts:
                     if b'filename="' in part:
@@ -583,11 +669,13 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                         account = part[header_end + 4 :].rstrip(b"\r\n").decode("utf-8").strip()
             else:
                 try:
-                    payload = json.loads(raw_body.decode("utf-8"))
-                    file_content = payload.get("content", "")
-                    file_name = payload.get("filename", "upload.csv")
-                    account = payload.get("account", "default_account")
-                except json.JSONDecodeError:
+                    payload = json.loads(raw_body)
+                    if not isinstance(payload, dict):
+                        raise BadRequest("Body must be a JSON object")
+                    file_content = _text_field(payload, "content")
+                    file_name = _text_field(payload, "filename", "upload.csv")
+                    account = _text_field(payload, "account", "default_account")
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     file_content = raw_body.decode("utf-8-sig", errors="replace")
 
             if not file_content.strip():
@@ -601,7 +689,8 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
             pipeline = PipelineService(source=source, classifier=classifier, repository=repo)
 
             try:
-                result = pipeline.run(source=file_content, source_account=account)
+                # A plain string without line breaks would be opened as a file path
+                result = pipeline.run(source=io.StringIO(file_content), source_account=account)
                 self._send_json(HTTPStatus.OK, {
                     "success": True,
                     "total_read": result.total_read,
@@ -613,16 +702,14 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
 
         def _handle_post_benchmark(self) -> None:
             """Run AI benchmark evaluation with synthetic transactions."""
-            content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length)
-
+            data = self._read_json()
             try:
-                data = json.loads(raw_body.decode("utf-8"))
-            except json.JSONDecodeError:
-                data = {}
-
-            count = int(data.get("count", 50))
-            noise = float(data.get("noise", 0.2))
+                count = int(data.get("count", 50))
+                noise = float(data.get("noise", 0.2))
+            except (TypeError, ValueError, OverflowError):
+                raise BadRequest("count and noise must be numbers") from None
+            if not 1 <= count <= 5000 or not 0.0 <= noise <= 1.0:
+                raise BadRequest("count must be between 1 and 5000 and noise between 0 and 1")
             classifier_name = data.get("classifier", "heuristic")
 
             if classifier_name == "claude" and os.environ.get("ANTHROPIC_API_KEY"):
@@ -648,6 +735,7 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                     "recall_by_category": {k.value: v for k, v in report.recall_by_category.items()},
                 })
             except Exception as e:
+                logger.exception("Request to %s failed", self.path)
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
     return LedgerlyHttpHandler
@@ -656,18 +744,12 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
 def run_server(port: int = 8000, db_path: str = "ledgerly.db") -> None:
     """Launch local HTTP server on specified port."""
     handler_class = create_handler(db_path=db_path)
-    server = HTTPServer(("0.0.0.0", port), handler_class)
-    print(f"\n=======================================================")
-    print(f"  LEDGERLY MOBILE GLASSMORPHISM FRONTEND IS RUNNING!   ")
-    print(f"=======================================================")
-    print(f"  Access in your browser: http://localhost:{port}")
-    print(f"  Database connected:     {db_path}")
-    print(f"  Press Ctrl+C to stop the server.")
-    print(f"=======================================================\n")
+    server = HTTPServer(("127.0.0.1", port), handler_class)
+    print(f"Ledgerly API on http://localhost:{port} (database: {db_path}). Press Ctrl+C to stop.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping Ledgerly web server...")
+        print("\nStopping Ledgerly API...")
         server.server_close()
 
 

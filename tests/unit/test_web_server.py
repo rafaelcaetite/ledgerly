@@ -151,6 +151,96 @@ def test_post_ingest_json(running_server: str) -> None:
         assert data["total_persisted"] == 2
 
 
+def _status(url: str, body: bytes | None = None, headers: dict[str, str] | None = None) -> int:
+    try:
+        with urlopen(Request(url, data=body, headers=headers or {})) as res:
+            return res.status
+    except HTTPError as e:
+        return e.code
+
+
+def test_overview_totals(running_server: str) -> None:
+    with urlopen(f"{running_server}/api/overview") as res:
+        data = json.load(res)
+    assert data["month"] == "2023-11"
+    assert data["monthly_spent"] == "49,90"
+    assert data["total_spent"] == "99.80"
+    assert data["balance"] == "0,20"
+
+
+def test_overview_of_empty_database_is_zero(tmp_path) -> None:
+    server = HTTPServer(("127.0.0.1", 0), create_handler(db_path=str(tmp_path / "empty.db")))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with urlopen(f"http://127.0.0.1:{server.server_port}/api/overview") as res:
+            data = json.load(res)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert data["monthly_spent"] == data["balance"] == "0,00"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/analytics?month=13",
+        "/api/analytics?month=abc",
+        "/api/transactions?limit=-1",
+    ],
+)
+def test_invalid_query_returns_400(running_server: str, path: str) -> None:
+    assert _status(running_server + path) == 400
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/api/learning/teach", b"not json"),
+        ("/api/learning/teach", b"[]"),
+        ("/api/learning/teach", b'{"pattern": "X", "category": "NOPE"}'),
+        ("/api/learning/teach", b'{"pattern": 5}'),
+        ("/api/learning/skip", b"{}"),
+        ("/api/benchmark", b'{"count": 1000000}'),
+    ],
+)
+def test_invalid_body_returns_400(running_server: str, path: str, body: bytes) -> None:
+    assert _status(running_server + path, body) == 400
+
+
+def test_ingest_does_not_open_server_files(running_server: str, tmp_path) -> None:
+    """Content that looks like a path is parsed as content, never read from disk."""
+    secret = tmp_path / "statement.csv"
+    secret.write_text("date,description,amount\n2024-01-01,SECRET,10.00\n")
+    body = json.dumps({"content": str(secret)}).encode()
+    assert _status(f"{running_server}/api/ingest", body) == 400
+
+
+def test_only_local_pages_may_call_the_api(running_server: str) -> None:
+    url = f"{running_server}/api/overview"
+    assert _status(url, headers={"Origin": "https://example.com"}) == 403
+    request = Request(url, headers={"Origin": "http://localhost:5173"})
+    with urlopen(request) as res:
+        assert res.headers["Access-Control-Allow-Origin"] == "http://localhost:5173"
+
+
+def test_teach_updates_past_and_future_transactions(running_server: str) -> None:
+    def post(path: str, payload: dict) -> dict:
+        with urlopen(Request(running_server + path, data=json.dumps(payload).encode())) as res:
+            return json.load(res)
+
+    row = "date,description,amount\n2024-0{}-02,PIX ENVIADO JOÃO SILVA,80.00\n"
+    post("/api/ingest", {"content": row.format(1)})
+    taught = post(
+        "/api/learning/teach",
+        {"pattern": "joão silva", "canonical_merchant": "Personal", "category": "HEALTH"},
+    )
+    assert taught["message"].startswith("Memória aprendida! 1 ")
+
+    post("/api/ingest", {"content": row.format(2)})
+    with urlopen(f"{running_server}/api/transactions?category=HEALTH") as res:
+        assert [t["merchant_name"] for t in json.load(res)["transactions"]] == ["Personal"] * 2
+
+
 def test_not_found_endpoint(running_server: str) -> None:
     """GET /unknown returns 404 JSON."""
     with pytest.raises(HTTPError) as exc_info:

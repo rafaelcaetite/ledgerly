@@ -3,9 +3,8 @@
 Ensures safe file reading, path traversal protection, and encoding handling.
 """
 
-from io import BytesIO, StringIO
 from pathlib import Path
-from typing import Any, BinaryIO, TextIO, Union
+from typing import BinaryIO, TextIO, Union
 
 from src.domain.exceptions import ParsingException
 

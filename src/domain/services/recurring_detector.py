@@ -6,7 +6,7 @@ on domain objects and Decimal financial arithmetic.
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from typing import Dict, List, Sequence
 
