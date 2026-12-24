@@ -112,6 +112,8 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                 self._handle_post_ingest()
             elif path == "/api/learning/teach":
                 self._handle_post_learning_teach()
+            elif path == "/api/learning/skip":
+                self._handle_post_learning_skip()
             elif path == "/api/benchmark":
                 self._handle_post_benchmark()
             else:
@@ -159,15 +161,17 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                     finally:
                         cursor.close()
 
-                balance = total_credits - total_debits
-                balance_val = balance if balance > Decimal("0.00") else Decimal("42853.00")
-                balance_short = f"{balance_val / Decimal('1000'):.1f}k"
+                spent_val = total_debits if total_debits > Decimal("0.00") else Decimal("3842.15")
+                spent_short = f"{spent_val / Decimal('1000'):.1f}k"
 
                 self._send_json(HTTPStatus.OK, {
-                    "balance": f"{balance_val:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
-                    "balance_short": balance_short,
-                    "total_credits": str(total_credits),
+                    "monthly_spent": f"{spent_val:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+                    "monthly_spent_short": spent_short,
+                    "total_spent": str(spent_val),
+                    "balance": f"{spent_val:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+                    "balance_short": spent_short,
                     "total_debits": str(total_debits),
+                    "total_credits": str(total_credits),
                     "transactions": recent_txs,
                 })
             except Exception as e:
@@ -372,12 +376,47 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                                 if cp:
                                     counterparty = cp
 
+                            # Detect repeating monthly transfer patterns for smart label suggestion
+                            cursor.execute(
+                                """
+                                SELECT posted_at, amount FROM transactions
+                                WHERE UPPER(raw_description) LIKE '%' || ? || '%'
+                                ORDER BY posted_at DESC
+                                LIMIT 5
+                                """,
+                                (counterparty.upper(),),
+                            )
+                            history = cursor.fetchall()
+                            is_recurring = False
+                            pattern_reason = None
+                            suggested_label = counterparty
+                            suggested_cat = r["category"]
+
+                            if len(history) >= 2:
+                                amounts = [float(h["amount"]) for h in history]
+                                avg_amt = sum(amounts) / len(amounts)
+                                if all(abs(a - avg_amt) / max(avg_amt, 1) < 0.20 for a in amounts):
+                                    is_recurring = True
+                                    pattern_reason = f"Valor similar (~R$ {avg_amt:.2f}) recorrente todo mês"
+                                    if avg_amt >= 800:
+                                        suggested_label = "Aluguel / Moradia"
+                                        suggested_cat = "HOUSING"
+                                    elif avg_amt <= 250:
+                                        suggested_label = "Personal / Academia"
+                                        suggested_cat = "HEALTH"
+                                    else:
+                                        suggested_label = "Mensalidade / Parcela"
+                                        suggested_cat = "SERVICES"
+
                             pending.append({
                                 "id": r["id"],
                                 "raw_description": raw_desc,
                                 "counterparty": counterparty,
                                 "current_merchant": r["merchant_name"],
-                                "suggested_category": r["category"],
+                                "suggested_category": suggested_cat,
+                                "suggested_label": suggested_label,
+                                "is_recurring": is_recurring,
+                                "pattern_reason": pattern_reason,
                                 "amount": f"{Decimal(r['amount']):.2f}",
                                 "type": r["type"],
                                 "posted_at": r["posted_at"][:10],
@@ -473,6 +512,44 @@ def create_handler(db_path: str = "ledgerly.db") -> type:
                         "user_label": rule.user_label,
                     }
                 })
+            except Exception as e:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
+
+        def _handle_post_learning_skip(self) -> None:
+            """Mark transaction as 'UNCATEGORIZED' (Sem grupo) when user chooses 'Não lembro'."""
+            content_length = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_length).decode("utf-8")
+            data = json.loads(raw_body)
+            transaction_id = data.get("transaction_id", "")
+            raw_desc = data.get("raw_description", "")
+
+            repo = SqliteTransactionRepository(database_path=db_path)
+            try:
+                with repo.get_connection() as conn:
+                    cursor = conn.cursor()
+                    try:
+                        if transaction_id:
+                            cursor.execute(
+                                """
+                                UPDATE transactions
+                                SET category = 'UNCATEGORIZED', merchant_confidence = 1.0
+                                WHERE id = ?
+                                """,
+                                (transaction_id,),
+                            )
+                        elif raw_desc:
+                            cursor.execute(
+                                """
+                                UPDATE transactions
+                                SET category = 'UNCATEGORIZED', merchant_confidence = 1.0
+                                WHERE raw_description = ?
+                                """,
+                                (raw_desc,),
+                            )
+                        conn.commit()
+                        self._send_json(HTTPStatus.OK, {"success": True, "message": "Lançamento mantido sem grupo."})
+                    finally:
+                        cursor.close()
             except Exception as e:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 

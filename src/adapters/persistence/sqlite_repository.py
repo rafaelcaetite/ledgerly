@@ -325,16 +325,17 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
                 try:
                     cursor.execute(
                         """
-                        SELECT merchant_name, category, posted_at, amount
-                        FROM transactions
-                        WHERE type = 'DEBIT' AND merchant_name IN (
+                        SELECT t.merchant_name, t.category, t.posted_at, t.amount
+                        FROM transactions t
+                        INNER JOIN (
                             SELECT merchant_name
                             FROM transactions
                             WHERE type = 'DEBIT'
                             GROUP BY merchant_name
                             HAVING COUNT(*) >= ?
-                        )
-                        ORDER BY merchant_name ASC, posted_at ASC
+                        ) m ON t.merchant_name = m.merchant_name
+                        WHERE t.type = 'DEBIT'
+                        ORDER BY t.merchant_name ASC, t.posted_at ASC
                         """,
                         (min_occurrences,),
                     )
@@ -353,10 +354,9 @@ class SqliteTransactionRepository(TransactionRepositoryPort):
         candidates: List[ExpenseCandidate] = []
         try:
             for r in rows:
-                s = r[2]
                 candidates.append(
                     ExpenseCandidate(
-                        posted_date=date(int(s[:4]), int(s[5:7]), int(s[8:10])),
+                        posted_date=date.fromisoformat(r[2][:10]),
                         amount=Decimal(r[3]),
                         merchant_name=r[0],
                         category=r[1],
