@@ -8,6 +8,7 @@ import re
 from typing import Optional
 
 _CLEAN_CURRENCY_REGEX = re.compile(r"[R$\s\xa0]")
+_THOUSANDS_ONLY_REGEX = re.compile(r"[1-9]\d{0,2}(?:([.,])\d{3})(?:\1\d{3})*")
 _PARENTHESES_NEGATIVE_REGEX = re.compile(r"^\((.+)\)$")
 
 
@@ -43,7 +44,10 @@ def parse_currency_decimal(raw_value: str) -> Optional[Decimal]:
         return None
 
     # Heuristic for thousands and decimal separators
-    if "," in cleaned and "." in cleaned:
+    if _THOUSANDS_ONLY_REGEX.fullmatch(cleaned):
+        # Money has two decimals at most, so 1.234 and 1,234 are thousands
+        normalized = re.sub(r"[.,]", "", cleaned)
+    elif "," in cleaned and "." in cleaned:
         last_comma = cleaned.rfind(",")
         last_dot = cleaned.rfind(".")
         if last_comma > last_dot:

@@ -74,3 +74,19 @@ def test_read_source_text_file_not_found(tmp_path):
 def test_read_source_text_directory_error(tmp_path):
     with pytest.raises(ParsingException, match="not a regular file"):
         read_source_text(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1.234", "1234"),
+        ("R$ 1.234.567", "1234567"),
+        ("-1,234", "-1234"),
+        ("0.125", "0.125"),
+        ("1234.56", "1234.56"),
+        ("12.34", "12.34"),
+        ("1.234,56", "1234.56"),
+    ],
+)
+def test_parse_currency_thousands_without_decimals(raw, expected):
+    assert parse_currency_decimal(raw) == Decimal(expected)
